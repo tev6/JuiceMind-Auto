@@ -2,6 +2,41 @@
 
 The full version history. The README only keeps the most recent versions; new ones move here.
 
+## 1.15.0
+
+- **Text answers (short answer / free response) stop for your review before they go in — and you can edit them.**
+  These are the most subjective answers and the least changeable once submitted. The card now shows an editable box:
+  fix the wording, hit **Submit**, and the edited text is written back to the page first; hit **Don't submit** to
+  leave it alone. On by default; switch it off in Settings ("Show text answers before turning them in").
+- **No more `**bold**` leftovers in answers.**
+  The site's answer box is plain text, so `**Because**` used to show up as a row of asterisks. Answers to text
+  questions now have bold, italic, list markers, inline-code backticks and heading markers stripped before they
+  reach the page; code and fill-in-the-blank answers are left exactly as they are (a blank's spelling matters, and
+  `**` inside code can be real code).
+- **Code questions can be rewritten several times, not just once.**
+  Every rewrite gets the previous failure (expected / actual output, timeout, error) together with
+  "this is attempt #N (retry #N)", so the model amends the previous version instead of starting
+  from scratch. The cap lives in Settings (1–6, default 3); the button is labelled "Let AI rewrite (retry #N)" and
+  the card says how many rewrites are left. Once they run out only "Submit anyway" and "Don't submit" remain.
+- **Timeouts and runtime errors are told apart.**
+  The site marks everything that did not pass as FAILED. Each failing case is now tagged **wrong output**,
+  **timeout** or **runtime error**, and the card header summarises it ("1 wrong output, 1 timed out"). The type is
+  read from the class and badge text (Timeout / Timed Out / Error) and, when that says nothing, from the expanded
+  details (`Execution timed out`, `Traceback … NameError`). The same information is handed to the rewrite.
+- **Coding questions without a Tests button are verified too.**
+  Those used to go "generate → submit", i.e. unverified. The script now uses the IDE's blue **Run code**: it runs the
+  program and compares the console output with the expected output written in the lesson, line by line — a match
+  submits as usual, while a mismatch, an exception or a run that never finishes is laid out on the card and waits for
+  you. When the lesson states no expected output the script does not guess; it asks whether to submit.
+- **New setting "Confirm before submitting anything"** (off by default).
+  Applies to multiple choice, fill-in-the-blank and code too: the script fills everything in and waits for your click.
+- **A page switch mid-flow can no longer submit the answer on another question.**
+  The site is a single-page app, so switching items only goes through history. The flow records the current page and
+  checks it at every step; if it changed, everything stops with an explanation. Right before submitting it confirms
+  the question is still on the page (when React re-renders and replaces the node, the question is found again by its
+  prompt; if it cannot be found, nothing is submitted).
+- 333 unit checks passing / 0 failing; 30 browser UI checks passing.
+
 ## 1.14.3
 
 - **Code questions get a second verification: the site IDE's orange "Tests" button runs the unit tests first.**

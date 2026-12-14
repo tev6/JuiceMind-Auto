@@ -10,14 +10,68 @@
 - blank: 按空位从左到右`;
 
   /**
-   * 第二次重试时额外加的规则。
-   * 必须写明这是**第二次**尝试：模型才知道上一版已经试过一次，
+   * 重写时额外加的规则。
+   * 必须写清楚这是第几次尝试：模型才知道上一版已经试过了，
    * 该在上一版的基础上改，而不是从头再来一遍。
    */
-  const RETRY_RULE =
-    '【这是第二次重试（retry #2）】你上一版程序没有通过站点的单元测试。' +
-    '请对照给出的「期望输出 / 实际输出 / 备注」改正程序，不要重复上一版的错误；' +
-    '仍然输出完整、可直接运行的程序（保留题目给的原代码结构）。';
+  function retryRule(attempt) {
+    const n = Math.max(2, Number(attempt) || 2);
+    return (
+      '【这是第 ' + n + ' 次尝试（retry #' + n + '）】你之前给出的程序没有通过站点的单元测试／运行验证。' +
+      '请对照给出的「期望输出 / 实际输出 / 备注」改正程序，不要重复之前版本里的错误；' +
+      '仍然输出完整、可直接运行的程序（保留题目给的原代码结构）。'
+    );
+  }
+
+  /** 失败类型 → 给模型和用户看的说法（站点只分 failed / timeout / error 三类） */
+  const FAIL_KIND = {
+    failed: {
+      zh: '答案不对（输出与期望不一致）',
+      en: 'wrong output (differs from what was expected)',
+    },
+    timeout: {
+      zh: '超时（程序跑太久，被站点中断）',
+      en: 'timeout (the program ran too long and was cut off)',
+    },
+    error: {
+      zh: '运行出错（抛异常或编译不过）',
+      en: 'runtime error (exception or compile failure)',
+    },
+  };
+
+  function failKindText(kind, lang) {
+    const k = FAIL_KIND[kind] || FAIL_KIND.failed;
+    return lang === 'en' ? k.en : k.zh;
+  }
+
+  function failKindLabel(kind) {
+    if (kind === 'timeout') return L('超时', 'timeout');
+    if (kind === 'error') return L('运行出错', 'error');
+    return L('答案不对', 'wrong output');
+  }
+
+  /**
+   * 去掉答案里混进来的 Markdown 记号。
+   *
+   * 站点的答题框是纯文本，`**重点**` 会原样显示成一串星号 —— 学生看到的是
+   * "**因为** 循环多跑了一轮"，很扎眼。这里只剥记号，不动内容本身。
+   * 只用在文字题（简答 / 自由回答）上；代码题填空的拼写不能碰。
+   */
+  function stripMd(text) {
+    let t = String(text == null ? '' : text);
+    if (!t) return t;
+    t = t.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1'); // 图片 → alt
+    t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1'); // 链接 → 文字
+    t = t.replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, '$2'); // 加粗
+    t = t.replace(/(^|[\s(（[「，。；：、])(\*{1}|_{1})(?=\S)([^*_\n]*?\S)\2(?=[\s)）\]」、，。；：！？]|$)/g, '$1$3'); // 斜体
+    t = t.replace(/~~(?=\S)([\s\S]*?\S)~~/g, '$1'); // 删除线
+    t = t.replace(/`([^`\n]+)`/g, '$1'); // 行内代码
+    t = t.replace(/^\s{0,3}#{1,6}\s+/gm, ''); // 标题
+    t = t.replace(/^\s{0,3}>\s?/gm, ''); // 引用
+    t = t.replace(/^\s{0,3}(?:[-*+·]|\d+[.)])\s+/gm, ''); // 列表符号
+    t = t.replace(/^(\s*)\*{3,}\s*$/gm, ''); // 分隔线
+    return t.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
 
   /* ============================ 6.5 拟人化输入 ============================ */
   /**
@@ -390,22 +444,25 @@
     },
 
     /**
-     * 第二次重试：把站点的测试失败信息喂给模型，让它改程序。
+     * 重写：把站点的失败信息喂给模型，让它改程序。
      *
-     * 提示词里必须写明这是「第二次重试」——模型才知道上一版已经试过一次，
-     * 该在上一版的基础上改，而不是从头再来。
+     * 提示词里必须写明这是「第几次尝试」——模型才知道上一版已经试过了，
+     * 该在上一版的基础上改，而不是从头再来一遍。
+     *
+     * @param {number} [attempt] 这是第几次尝试（2 = 第一次重写）
      */
-    async retryWithTests(q, scan, idx, failures) {
+    async retryWithTests(q, scan, idx, failures, attempt) {
       if (!Store.get('apiKey')) throw new Error('请先在「设置」里填写 API Key');
+      const n = Math.max(2, Number(attempt) || 2);
       const messages = [
-        { role: 'system', content: this.systemPrompt() + '\n\n' + RETRY_RULE },
+        { role: 'system', content: this.systemPrompt() + '\n\n' + retryRule(n) },
         {
           role: 'user',
           content: [
             this.contextFor(scan, q),
             this.questionBlock(q, idx),
-            this.testFailBlock(failures),
-            '\n这是第二次重试，请根据上面的测试失败信息改正程序，给出这一题的答案 JSON。',
+            this.testFailBlock(failures, n, q._verifySource),
+            '\n这是第 ' + n + ' 次尝试，请根据上面的失败信息改正程序，给出这一题的答案 JSON。',
           ].join('\n\n'),
         },
       ];
@@ -422,19 +479,27 @@
       return answer;
     },
 
-    /** 把测试失败信息整理成给模型看的块 */
-    testFailBlock(failures) {
+    /** 把验证失败信息整理成给模型看的块 */
+    testFailBlock(failures, attempt, source) {
+      const n = Math.max(2, Number(attempt) || 2);
       const list = failures && failures.length ? failures : [];
-      if (!list.length) return '【站点单元测试结果】第一次尝试没有通过测试，但没有读到具体用例，请自己复核程序。';
-      const lines = ['【站点单元测试结果：第一次尝试没有通过】'];
+      const runMode = source === 'run';
+      if (!list.length) {
+        return (
+          '【站点验证结果】第 ' + n + ' 次尝试没有通过，但没有读到具体用例，请自己复核程序（尤其是循环边界与输出的每一行）。'
+        );
+      }
+      const lines = ['【站点验证结果：第 ' + n + ' 次尝试没有通过】'];
       list.forEach((f, i) => {
         lines.push('--- 失败用例 ' + (i + 1) + ' ---');
         if (f.name) lines.push('测试名：' + f.name);
+        lines.push('失败类型：' + failKindText(f.kind || 'failed', 'zh'));
         if (f.description) lines.push('测试说明：' + f.description);
         if (f.expected) lines.push('期望输出：\n' + f.expected);
         if (f.actual) lines.push('实际输出：\n' + f.actual);
         if (f.notes) lines.push('测试备注：' + f.notes);
       });
+      if (runMode) lines.push('（这是「运行程序 + 比对输出」的结果，不是单元测试）');
       return lines.join('\n');
     },
 
@@ -511,12 +576,15 @@
         answers = parsed.code || parsed.selected || parsed.choice || parsed.text || '';
       }
       if (!Array.isArray(answers)) answers = [answers];
+      const type = parsed.type || q.type;
+      // 文字题是纯文本框，Markdown 记号会原样显示成星号 —— 进页面之前就剥掉
+      const texty = type === 'short' || type === 'free';
       answers = answers
         .map((a) => (typeof a === 'string' ? a : JSON.stringify(a)))
         .map((a) => a.replace(/^```[a-zA-Z]*\n?/, '').replace(/```$/, ''))
+        .map((a) => (texty ? stripMd(a) : a))
         .map((a) => (a.length < 400 && /\n/.test(a) ? a.replace(/\n+$/, '') : a));
 
-      const type = parsed.type || q.type;
       const out = {
         type,
         answers,
@@ -1179,7 +1247,50 @@
       return !!r.ok;
     },
 
+    /**
+     * 提交之前确认这道题还在当前页面上。
+     *
+     * React 重新渲染会把旧节点换掉（上面的 submitButton 就是因此每次都重新找），
+     * 所以节点掉了先按题干重新找一遍；**页面本身**换了就直接拒绝 ——
+     * 交到别人页面上是改不回来的。
+     */
+    reanchor(q) {
+      if (!q) return false;
+      if (q.container && document.contains(q.container)) return true;
+      let scan = null;
+      try {
+        scan = PageModel.scan();
+      } catch (e) {
+        scan = null;
+      }
+      const list = (scan && scan.questions) || [];
+      const want = oneLine(q.prompt || '');
+      const hit = want
+        ? list.find((o) => o.type === q.type && oneLine(o.prompt || '') === want)
+        : list.find((o, i) => o.type === q.type && i === (q._idx || 0));
+      if (!hit) return false;
+      q.container = hit.container;
+      q.editor = hit.editor || q.editor;
+      q.options = hit.options || q.options;
+      return true;
+    },
+
     async submit(q) {
+      if (!q) return { ok: false, msg: L('没有找到这道题', 'This question is gone') };
+      // 页面换了就别交：宁可不交，也不要交到别的题目上
+      if (!Nav.samePage(q)) {
+        return { ok: false, pageChanged: true, msg: Nav.changedMsg() };
+      }
+      if (!this.reanchor(q)) {
+        return {
+          ok: false,
+          pageChanged: true,
+          msg: L(
+            '这道题已经不在页面上了（页面被切换或重新渲染），已停止提交。请重新扫描后再试。',
+            'This question is no longer on the page (it was switched or re-rendered) — submission stopped. Scan again and retry.'
+          ),
+        };
+      }
       // 已经交过的题：站点把提交按钮锁死了（disabled 来自页面的 canSubmit），
       // 点它没有意义。这种时候直接跳过，不去碰按钮。
       const st = this.submitState(q);
@@ -1615,45 +1726,57 @@
     /** 从总览面板里读数字：测试卡里有「N Tests Total / N Passed / N Failed」 */
     readSummary(panel) {
       const root = panel || document.querySelector('.la0T6q_root');
-      const out = { suites: 0, tests: 0, passed: 0, failed: 0, timeout: 0, none: false };
+      const out = { suites: 0, tests: 0, passed: 0, failed: 0, timeout: 0, error: 0, none: false };
       if (!root) return out;
       const num = (s) => {
         const m = String(s || '').match(/(\d+)/);
         return m ? Number(m[1]) : 0;
+      };
+      // 徽章上可能写 "2 Failed" / "1 Timeout" / "1 Timed Out" / "1 Error"，也可能只写数字
+      const add = (el) => {
+        const t = oneLine(textOf(el) || '').toLowerCase();
+        const v = num(textOf(el));
+        if (/pass/.test(t)) out.passed += v;
+        else if (/time|\bout\b|超时/.test(t)) out.timeout += v;
+        else if (/error|exception|crash|报错/.test(t)) out.error += v;
+        else if (/fail/.test(t)) out.failed += v;
+        else if (/^\d+$/.test(t)) out.failed += v; // 只写了数字的徽章：当成失败算，宁可让用户看一眼
       };
       const total = root.querySelector('.la0T6q_testSummaryText');
       if (total) out.suites = num(textOf(total));
       root.querySelectorAll('.la0T6q_testCard').forEach((card) => {
         const tt = card.querySelector('.la0T6q_testCardTotalTests');
         if (tt) out.tests += num(textOf(tt));
-        card.querySelectorAll('.la0T6q_testCardBadge').forEach((b) => {
-          const t = oneLine(textOf(b) || '').toLowerCase();
-          const v = num(textOf(b));
-          if (/passed/.test(t)) out.passed += v;
-          else if (/failed/.test(t)) out.failed += v;
-          else if (/timeout/.test(t)) out.timeout += v;
-        });
+        card.querySelectorAll('.la0T6q_testCardBadge').forEach(add);
       });
       // 兜底：总览上的徽章也算一遍
       if (!out.tests) {
-        root.querySelectorAll('.la0T6q_testSummaryBadge').forEach((b) => {
-          const t = oneLine(textOf(b) || '').toLowerCase();
-          const v = num(textOf(b));
-          if (/passed/.test(t)) out.passed += v;
-          else if (/failed/.test(t)) out.failed += v;
-          else if (/timeout/.test(t)) out.timeout += v;
-        });
+        root.querySelectorAll('.la0T6q_testSummaryBadge').forEach(add);
         const tt = root.querySelector('.la0T6q_testSummaryText');
-        out.tests = out.passed + out.failed + out.timeout;
+        out.tests = out.passed + out.failed + out.timeout + out.error;
         if (tt && !out.suites) out.suites = num(textOf(tt));
       }
       return out;
     },
 
     /**
-     * 读出每个错题的具体信息（期望输出 / 实际输出 / 备注）。
-     * 流程：点 View Results → 等结果弹窗 → 展开每一条 FAILED → 读详情。
-     * @returns {Array<{name:string,description:string,expected:string,actual:string,notes:string}>}
+     * 一条用例属于哪种失败。
+     * 站点只用 class 和文案区分「失败 / 超时 / 报错」，认哪个算哪个，都认不出来就是答案不对。
+     */
+    kindOf(headCls, badge, name, text) {
+      const s = [headCls, badge, name].join(' ').toLowerCase();
+      if (/timeout|timed[_\s-]?out|超时/.test(s)) return 'timeout';
+      if (/error|exception|crash|报错/.test(s)) return 'error';
+      // 站点常常把一切都标成 failed：那就翻详情，看是超时、报错，还是单纯输出不对
+      if (/timed?\s*out|time\s*limit|timeout|执行超时|运行超时/i.test(text)) return 'timeout';
+      if (/traceback \(most recent call last\)|syntaxerror|nameerror|typeerror|indexerror|valueerror|keyerror|modulenotfound|indentationerror|zerodivisionerror|attributeerror|exception/i.test(text)) return 'error';
+      return 'failed';
+    },
+
+    /**
+     * 读出每个没通过用例的具体信息（期望输出 / 实际输出 / 备注）。
+     * 流程：点 View Results → 等结果弹窗 → 展开每一条没通过的 → 读详情。
+     * @returns {Array<{name:string,kind:string,description:string,expected:string,actual:string,notes:string}>}
      */
     async readFailures(timeout) {
       const out = [];
@@ -1679,10 +1802,17 @@
       const items = Array.prototype.slice.call(box.querySelectorAll('.agmXLG_testItem'));
       for (const it of items) {
         const head = it.querySelector('.agmXLG_testHeader');
-        const failed =
-          (head && head.className && /agmXLG_failed/.test(String(head.className))) ||
-          /FAILED/i.test(String(textOf(it) || ''));
-        if (!failed) continue;
+        const headCls = String((head && head.className) || '');
+        const badgeEl = it.querySelector(
+          '.agmXLG_failedBadge,.agmXLG_passedBadge,.agmXLG_timeoutBadge,.agmXLG_errorBadge'
+        );
+        const badge = oneLine((badgeEl && badgeEl.textContent) || '');
+        const nameEl = it.querySelector('.agmXLG_testName');
+        const rawName = oneLine((nameEl && nameEl.textContent) || '');
+
+        // 通过的用例不用展开，也别混进失败列表
+        if (/agmXLG_passed/.test(headCls) || /^PASSED/i.test(badge)) continue;
+        if (/PASSED/i.test(rawName) && !/FAILED|TIMEOUT|ERROR|TIMED/i.test(rawName)) continue;
 
         const icon = it.querySelector('.agmXLG_expandIcon');
         if (icon) {
@@ -1702,13 +1832,12 @@
         });
 
         let name = rows['Name'] || '';
-        if (!name) {
-          name = oneLine((it.querySelector('.agmXLG_testName') || {}).textContent || '')
-            .replace(/(FAILED|PASSED|TIMEOUT)$/i, '')
-            .trim();
-        }
+        if (!name) name = rawName.replace(/(FAILED|PASSED|TIMEOUT|TIMED\s*OUT|ERROR)\s*$/i, '').trim();
+        // 展开之后才读正文：超时和报错的线索就藏在 Description / Notes 里
+        const text = String(textOf(it) || '');
         out.push({
           name: name,
+          kind: this.kindOf(headCls, badge, rawName, text),
           description: rows['Description'] || '',
           expected: rows['Expected'] || '',
           actual: rows['Actual'] || '',
@@ -1716,6 +1845,17 @@
         });
       }
       return out;
+    },
+
+    /** 一句话说清这次跑出来几种问题（超时和报错要单独说出来，不能都算「失败」） */
+    describe(summary) {
+      const s = summary || {};
+      const parts = [];
+      if (s.failed) parts.push(L(`${s.failed} 个答案不对`, `${s.failed} wrong output`));
+      if (s.timeout) parts.push(L(`${s.timeout} 个超时`, `${s.timeout} timed out`));
+      if (s.error) parts.push(L(`${s.error} 个运行出错`, `${s.error} errored`));
+      if (!parts.length) return '';
+      return parts.join(L('、', ', '));
     },
 
     /** 把站点的两个面板都关掉（不然会挡住 IDE，后面的提交点不到） */
@@ -1756,18 +1896,359 @@
       if (!this.available()) return { state: 'none', msg: 'no-button' };
       const run = await this.run(timeout);
       if (!run.ok) return { state: 'error', msg: run.reason || 'run-failed' };
-      const summary = run.summary || { tests: 0, passed: 0, failed: 0, timeout: 0 };
+      const summary = run.summary || { tests: 0, passed: 0, failed: 0, timeout: 0, error: 0 };
       if (!summary.tests) {
         this.close();
         return { state: 'none', summary };
       }
-      if (!summary.failed && !summary.timeout) {
+      // 三种都算没过：答案不对、跑超时、运行出错
+      const bad = (summary.failed || 0) + (summary.timeout || 0) + (summary.error || 0);
+      if (!bad) {
         this.close();
         return { state: 'passed', summary };
       }
       const failures = await this.readFailures();
       this.close();
-      return { state: 'failed', summary, failures };
+      return { state: 'failed', summary, failures, msg: this.describe(summary) };
+    },
+  };
+
+  /* ============================ 8.7 用 Run code 做兜底验证 ============================ */
+  /**
+   * 有些编程题页面上没有橙色的「Tests」按钮（不是每道题都配了单元测试），
+   * 以前这种情况插件就直接交上去了 —— 等于没验。
+   *
+   * 这里换一条路：点 IDE 左上角蓝灰色的「Run code」把程序真的跑一遍，
+   * 再把运行输出和课程正文里写的「期望输出」对一下。
+   *
+   * 输出读哪里（2026-12 真页实测）：xterm 用 canvas 画字，`.xterm-rows` 是空的，
+   * 但 `.xterm .live-region`（aria-live 播报区）里有**完整 stdout，带换行**。
+   * 读不到时退到无障碍树（只有可见行）和 `.xterm-rows` 的文本。
+   *
+   * 期望输出读哪里：课程正文 `[data-testid="lesson-body-editor"]` 里
+   * “... the console should display:” 后面紧跟的那个 `<pre>`。
+   */
+  const Runner = {
+    /** 蓝灰色的「Run code」按钮 */
+    runButton() {
+      return document.querySelector('[aria-label="Run code"]');
+    },
+
+    available() {
+      try {
+        return !!this.runButton();
+      } catch (e) {
+        return false;
+      }
+    },
+
+    async waitAvailable(timeout) {
+      const t0 = Date.now();
+      while (Date.now() - t0 < (timeout || 3000)) {
+        if (this.available()) return true;
+        await sleep(250);
+      }
+      return false;
+    },
+
+    /** 运行前/运行中会出现的噪音行 */
+    NOISE: /^(?:initializing project.*|please be patient.*|running\.{0,3}|compiling\.{0,3}|building\.{0,3}|starting\.{0,3})$/i,
+
+    /** 控制台里的原始文本（保留换行） */
+    output() {
+      // ① aria-live 播报区：内容最全
+      const live = document.querySelector('.xterm .live-region') || document.querySelector('.live-region');
+      const fromLive = this.clean(live && live.textContent);
+      if (fromLive) return fromLive;
+
+      // ② 无障碍树：只有渲染过的行，按 aria-posinset 排一下
+      const tree = document.querySelector('.xterm .xterm-accessibility-tree') || document.querySelector('.xterm-accessibility-tree');
+      if (tree) {
+        const rows = Array.prototype.slice.call(tree.querySelectorAll('[role="listitem"], div'));
+        const txt = rows
+          .filter((r) => String(r.textContent || '').trim())
+          .sort((a, b) => (Number(a.getAttribute('aria-posinset')) || 0) - (Number(b.getAttribute('aria-posinset')) || 0))
+          .map((r) => String(r.textContent || ''))
+          .join('\n');
+        const cleaned = this.clean(txt);
+        if (cleaned) return cleaned;
+      }
+
+      // ③ 兜底：控制台容器里每一行的文本
+      const box = document.querySelector('[class*="consoleContainer" i]');
+      if (box) {
+        const rows = Array.prototype.slice.call(box.querySelectorAll('.xterm-rows > div'));
+        const cleaned = this.clean(rows.map((r) => String(r.textContent || '')).join('\n'));
+        if (cleaned) return cleaned;
+      }
+      return '';
+    },
+
+    clean(s) {
+      const t = String(s == null ? '' : s).replace(/\r\n?/g, '\n');
+      return t
+        .split('\n')
+        .map((l) => l.replace(/\s+$/, ''))
+        .join('\n')
+        .replace(/^\n+/, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    },
+
+    /** 比对用：去掉空行、行尾空格和加载态噪音 */
+    payload(text) {
+      return String(text == null ? '' : text)
+        .replace(/\r\n?/g, '\n')
+        .split('\n')
+        .map((l) => l.replace(/[ \t]+/g, ' ').trim())
+        .filter((l) => l && !this.NOISE.test(l))
+        .join('\n');
+    },
+
+    /** 逐行严格比对：多一行、少一行、差一个字符都算不一致（宁可让用户看一眼） */
+    same(a, b) {
+      const A = this.payload(a).split('\n').filter(Boolean);
+      const B = this.payload(b).split('\n').filter(Boolean);
+      if (!A.length || !B.length || A.length !== B.length) return false;
+      for (let i = 0; i < A.length; i++) if (A[i] !== B[i]) return false;
+      return true;
+    },
+
+    /** 课程正文里写的期望输出 */
+    expected() {
+      const body =
+        document.querySelector('[data-testid="lesson-body-editor"]') ||
+        document.querySelector('[data-testid="lesson-body"]') ||
+        PageModel.scope ||
+        document.body;
+      if (!body) return '';
+      const pres = Array.prototype.slice.call(body.querySelectorAll('pre')).filter((p) => isVisible(p) && String(p.textContent || '').trim());
+      if (!pres.length) return '';
+
+      // 正文里的引导句：「… the console should display:」/「你的程序应该输出：」
+      const want = /(?:should\s+(?:display|print|output|show|look|give|produce|read)|expected\s+output|console\s+output|应该(?:输出|打印|显示)|应当(?:输出|打印|显示)|期望输出)/i;
+      let anchor = null;
+      try {
+        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, null, false);
+        while (walker.nextNode()) {
+          const t = walker.currentNode.nodeValue || '';
+          if (want.test(t)) {
+            anchor = walker.currentNode.parentElement;
+            break;
+          }
+        }
+      } catch (e) {
+        anchor = null;
+      }
+      if (anchor) {
+        const hit = pres.find((p) => (anchor.compareDocumentPosition(p) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+        if (hit) return this.clean(textOf(hit));
+      }
+      // 找不到引导句：正文里最后一个 <pre> 通常就是期望输出
+      return this.clean(textOf(pres[pres.length - 1]));
+    },
+
+    isLoading(text) {
+      return /initializing project|please be patient/i.test(String(text || ''));
+    },
+
+    /** 点 Run，等输出稳定下来（连续两次读到同一段就算跑完了） */
+    async run(timeout) {
+      const btn = this.runButton();
+      if (!btn) return { ok: false, reason: 'no-button' };
+      const limit = timeout || 30000;
+      const before = this.payload(this.output());
+      try {
+        btn.click();
+      } catch (e) {
+        return { ok: false, reason: 'click-failed' };
+      }
+
+      const t0 = Date.now();
+      let text = '';
+      let last = before;
+      let stable = 0;
+      let settled = false;
+      while (Date.now() - t0 < limit) {
+        await sleep(400);
+        text = this.output();
+        if (text && text === last) {
+          stable++;
+          if (stable >= 2) {
+            settled = true;
+            break;
+          }
+        } else {
+          stable = 0;
+        }
+        last = text;
+      }
+      const ms = Date.now() - t0;
+      if (!text || !this.payload(text)) return { ok: false, reason: this.isLoading(text) ? 'timeout' : 'empty', text, ms };
+      if (!settled) return { ok: false, reason: 'timeout', text, ms };
+      return { ok: true, text, ms };
+    },
+
+    /**
+     * 跑一遍 + 比对。
+     * @returns {{state:'passed'|'failed'|'none'|'error', kind?:string, failures?:Array, expected?:string, actual?:string, msg?:string}}
+     */
+    async verify(timeout) {
+      if (!this.available()) return { state: 'none', msg: 'no-button' };
+      const exp = this.expected();
+      const run = await this.run(timeout);
+      const got = this.payload((run && run.text) || '');
+
+      if (!run.ok) {
+        if (run.reason === 'click-failed' || run.reason === 'no-button') {
+          return { state: 'error', msg: run.reason };
+        }
+        const kind = run.reason === 'timeout' ? 'timeout' : 'error';
+        return {
+          state: 'failed',
+          kind: kind,
+          expected: exp,
+          actual: got,
+          failures: [
+            {
+              name: L('运行程序', 'Run the program'),
+              kind: kind,
+              description:
+                run.reason === 'timeout'
+                  ? L('程序跑了很久都没有停下来（可能死循环或还在等输入）', 'The program kept running and never stopped (infinite loop, or waiting for input?)')
+                  : L('点了 Run 之后没读到任何输出（程序没跑起来，或控制台没渲染出来）', 'Nothing appeared after clicking Run (the program did not start, or the console did not render)'),
+              expected: exp,
+              actual: got || L('（没有输出）', '(no output)'),
+            },
+          ],
+        };
+      }
+
+      // 程序自己抛了异常：不管是哪里不对，先按「运行出错」处理
+      if (/Traceback \(most recent call last\)|^\s*(?:[A-Za-z_]*Error|Exception)\b.*$/im.test(got)) {
+        return {
+          state: 'failed',
+          kind: 'error',
+          expected: exp,
+          actual: got,
+          failures: [
+            {
+              name: L('运行程序', 'Run the program'),
+              kind: 'error',
+              description: L('程序抛了异常，还没跑完就停了', 'The program raised an exception and stopped'),
+              expected: exp,
+              actual: got,
+            },
+          ],
+        };
+      }
+
+      if (!exp) {
+        // 正文里没写期望输出：比不出来，不猜，交给用户确认
+        return { state: 'none', msg: 'no-expected', expected: '', actual: got };
+      }
+
+      if (this.same(got, exp)) return { state: 'passed', kind: 'run', expected: exp, actual: got };
+
+      return {
+        state: 'failed',
+        kind: 'failed',
+        expected: exp,
+        actual: got,
+        failures: [
+          {
+            name: L('运行输出', 'Run output'),
+            kind: 'failed',
+            description: L('程序跑完了，但输出和课程里写的不一致', 'The program finished, but the output differs from what the lesson says'),
+            expected: exp,
+            actual: got,
+          },
+        ],
+      };
+    },
+  };
+
+  /* ============================ 8.8 页面切换守卫 ============================ */
+  /**
+   * 流程跑到一半，用户点了侧栏里的另一个条目 —— 页面换了，
+   * 但插件手里的题目节点还是上一页的。
+   *
+   * 以前这种时候 `findSubmitButtons` 会退到 `document.body` 去找按钮，
+   * 于是可能把这道题的答案点进**新页面**的提交框，交出去就改不回来了。
+   *
+   * 这里记一个「页面指纹」，每个循环都跟它比一次；一旦变了就停下，
+   * 由用户重新扫描再继续。
+   */
+  const Nav = {
+    _hooked: false,
+    _seq: 0,
+
+    mark() {
+      try {
+        return location.pathname + (location.search || '');
+      } catch (e) {
+        return '';
+      }
+    },
+
+    /** 站点是 SPA：换页只走 history，不会触发 load，所以得自己拦一下 */
+    hook() {
+      if (this._hooked) return;
+      this._hooked = true;
+      ['pushState', 'replaceState'].forEach((name) => {
+        try {
+          const orig = history[name];
+          if (typeof orig !== 'function') return;
+          history[name] = function () {
+            const r = orig.apply(this, arguments);
+            Nav._seq++;
+            return r;
+          };
+        } catch (e) {
+          /* 某些页面把 history 冻住了，忽略 */
+        }
+      });
+      try {
+        window.addEventListener('popstate', () => {
+          Nav._seq++;
+        });
+      } catch (e) {
+        /* ignore */
+      }
+    },
+
+    /** 流程开始：记下当前页面 */
+    begin() {
+      this.hook();
+      return { mark: this.mark(), seq: this._seq };
+    },
+
+    /** 从 begin() 到现在，页面换了没有 */
+    changed(from) {
+      if (!from) return false;
+      return from.mark !== this.mark();
+    },
+
+    /** 把这道题绑到抓它的那一页上 */
+    tag(q) {
+      if (!q) return q;
+      this.hook();
+      q._pageMark = this.mark();
+      return q;
+    },
+
+    /** 这道题还在不在原来那一页 */
+    samePage(q) {
+      if (!q || !q._pageMark) return true;
+      return q._pageMark === this.mark();
+    },
+
+    /** 给用户看的话 */
+    changedMsg() {
+      return L(
+        '页面已经切换，流程已停止（避免把答案交到别的页面上）。回到原来那一页重新扫描即可继续。',
+        'The page changed, so the flow stopped to avoid turning answers in on another page. Go back and scan again to continue.'
+      );
     },
   };
 

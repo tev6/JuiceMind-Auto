@@ -97,6 +97,32 @@
 注意：跑的是**服务器上的代码**，所以点 Tests 之前要先等页面把编辑器里的代码同步过去
 （脚本用设置里的「代码写入后等待」秒数）。
 
+### 不是每道编程题都有 Tests 按钮 → 改用 Run code（2026-12 真页实测，v1.15.0）
+
+工具条里还有一个**蓝色按钮「Run code」**（`[aria-label="Run code"]`，`<button class="vByk1a_*">`）。
+有些编程题没配单元测试，页面上就没有橙色的 Tests，只有一个 Run。
+
+点 Run 之后会冒出控制台：`[class*="consoleContainer"]`（实测 `.FNfgza_consoleContainer`），
+里面是 `div.terminal.xterm`。**xterm 用 canvas 画字，`.xterm-rows` 里是空的**，DOM 上读不到文本，
+能读到全文的只有两处：
+
+- `.xterm .live-region`（`aria-live="assertive"` 的播报区）—— **整段 stdout，带换行**。
+  实测读到 `11\n10\n9\n8\n…\n2\nIgnition!\nLiftoff!\nRocket launched successfully!\n`。
+- `.xterm .xterm-accessibility-tree > div[role="listitem"]` —— 只有**渲染过的那几行**（带
+  `aria-posinset` / `aria-setsize`），滚出视野的行会丢，所以只当兜底。
+
+运行初期还会出现加载态：`Initializing project... / Please be patient`，这时读到的不是程序输出。
+
+**期望输出写在课程正文里**：`[data-testid="lesson-body-editor"]` 中
+“When all errors are fixed, the console should display:” 这类引导句后面紧跟一个 `<pre>`，
+内容就是期望输出（实测 `10\n9\n8\n…Ignition!\nLiftoff!\nRocket launched successfully!`）。
+注意 Run 的输出有时**比正文多一行**（例如正文从 10 开始、程序从 11 开始），所以比对必须**逐行严格比**，
+不能只看包含关系。
+
+插件的做法（`Runner`）：点 Run → 每 400ms 读一次输出，连续两次读到同一段就算跑完 →
+按行 trim、去空行、滤掉加载态噪音，再和正文 `<pre>` 逐行比：
+一致 = 通过；不一致 / 抛 `Traceback` / 读到加载态或一直不稳定 = 没过，交给用户拍板。
+
 ## 写入方式（实测）
 
 | 目标 | 可用方法 | 备注 |

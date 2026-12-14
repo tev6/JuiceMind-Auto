@@ -5,7 +5,7 @@
 // @updateURL    https://raw.githubusercontent.com/tev6/JuiceMind-Auto/main/juicemind-ai-assistant.user.js
 // @downloadURL  https://raw.githubusercontent.com/tev6/JuiceMind-Auto/main/juicemind-ai-assistant.user.js
 // @supportURL   https://github.com/tev6/JuiceMind-Auto/issues
-// @version      1.14.3
+// @version      1.15.0
 // @description  为 JuiceMind 学习平台提供 AI 辅助答题：自动识别教程/选择题/简答/编程/Parsons 等页面形式，调用外部大模型 API 生成答案并填入。玻璃拟态悬浮窗，跟随站点配色。
 // @author       tev6
 // @match        https://play.juicemind.com/*
@@ -55,7 +55,7 @@
    *   8. 启动               Bootstrap
    * ========================================================================= */
 
-  const VERSION = '1.14.3';
+  const VERSION = '1.15.0';
   const LOG_PREFIX = '[JM-AI]';
 
   /* ============================ 0. 工具函数 ============================ */
@@ -230,6 +230,9 @@
     summaryTokens: 4096, // 页面总结 / 对话的上限（总结一整页要写的比较多）
     codeWaitSec: 5, // 代码写进编辑器后等几秒再提交（3~10 秒）
     testVerify: true, // 代码题提交前先跑站点 IDE 的 Test 做二次验证（失败会让用户确认）
+    codeRetryMax: 3, // 代码题最多让 AI 重写几次（1~6），每次都会带上上一次的失败信息
+    reviewText: true, // 文字/自由回答题提交前先停下来给用户看一遍（可以直接改）
+    confirmSubmit: false, // 提交任何内容前都先让用户确认一次
     extraHeaders: '',
     explain: false, // 是否让模型返回解析（更耗 token，默认关）
     jsonMode: true, // 请求 response_format=json_object，失败自动降级
@@ -1874,14 +1877,68 @@
 - blank: 按空位从左到右`;
 
   /**
-   * 第二次重试时额外加的规则。
-   * 必须写明这是**第二次**尝试：模型才知道上一版已经试过一次，
+   * 重写时额外加的规则。
+   * 必须写清楚这是第几次尝试：模型才知道上一版已经试过了，
    * 该在上一版的基础上改，而不是从头再来一遍。
    */
-  const RETRY_RULE =
-    '【这是第二次重试（retry #2）】你上一版程序没有通过站点的单元测试。' +
-    '请对照给出的「期望输出 / 实际输出 / 备注」改正程序，不要重复上一版的错误；' +
-    '仍然输出完整、可直接运行的程序（保留题目给的原代码结构）。';
+  function retryRule(attempt) {
+    const n = Math.max(2, Number(attempt) || 2);
+    return (
+      '【这是第 ' + n + ' 次尝试（retry #' + n + '）】你之前给出的程序没有通过站点的单元测试／运行验证。' +
+      '请对照给出的「期望输出 / 实际输出 / 备注」改正程序，不要重复之前版本里的错误；' +
+      '仍然输出完整、可直接运行的程序（保留题目给的原代码结构）。'
+    );
+  }
+
+  /** 失败类型 → 给模型和用户看的说法（站点只分 failed / timeout / error 三类） */
+  const FAIL_KIND = {
+    failed: {
+      zh: '答案不对（输出与期望不一致）',
+      en: 'wrong output (differs from what was expected)',
+    },
+    timeout: {
+      zh: '超时（程序跑太久，被站点中断）',
+      en: 'timeout (the program ran too long and was cut off)',
+    },
+    error: {
+      zh: '运行出错（抛异常或编译不过）',
+      en: 'runtime error (exception or compile failure)',
+    },
+  };
+
+  function failKindText(kind, lang) {
+    const k = FAIL_KIND[kind] || FAIL_KIND.failed;
+    return lang === 'en' ? k.en : k.zh;
+  }
+
+  function failKindLabel(kind) {
+    if (kind === 'timeout') return L('超时', 'timeout');
+    if (kind === 'error') return L('运行出错', 'error');
+    return L('答案不对', 'wrong output');
+  }
+
+  /**
+   * 去掉答案里混进来的 Markdown 记号。
+   *
+   * 站点的答题框是纯文本，`**重点**` 会原样显示成一串星号 —— 学生看到的是
+   * "**因为** 循环多跑了一轮"，很扎眼。这里只剥记号，不动内容本身。
+   * 只用在文字题（简答 / 自由回答）上；代码题填空的拼写不能碰。
+   */
+  function stripMd(text) {
+    let t = String(text == null ? '' : text);
+    if (!t) return t;
+    t = t.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1'); // 图片 → alt
+    t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1'); // 链接 → 文字
+    t = t.replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, '$2'); // 加粗
+    t = t.replace(/(^|[\s(（[「，。；：、])(\*{1}|_{1})(?=\S)([^*_\n]*?\S)\2(?=[\s)）\]」、，。；：！？]|$)/g, '$1$3'); // 斜体
+    t = t.replace(/~~(?=\S)([\s\S]*?\S)~~/g, '$1'); // 删除线
+    t = t.replace(/`([^`\n]+)`/g, '$1'); // 行内代码
+    t = t.replace(/^\s{0,3}#{1,6}\s+/gm, ''); // 标题
+    t = t.replace(/^\s{0,3}>\s?/gm, ''); // 引用
+    t = t.replace(/^\s{0,3}(?:[-*+·]|\d+[.)])\s+/gm, ''); // 列表符号
+    t = t.replace(/^(\s*)\*{3,}\s*$/gm, ''); // 分隔线
+    return t.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
 
   /* ============================ 6.5 拟人化输入 ============================ */
   /**
@@ -2254,22 +2311,25 @@
     },
 
     /**
-     * 第二次重试：把站点的测试失败信息喂给模型，让它改程序。
+     * 重写：把站点的失败信息喂给模型，让它改程序。
      *
-     * 提示词里必须写明这是「第二次重试」——模型才知道上一版已经试过一次，
-     * 该在上一版的基础上改，而不是从头再来。
+     * 提示词里必须写明这是「第几次尝试」——模型才知道上一版已经试过了，
+     * 该在上一版的基础上改，而不是从头再来一遍。
+     *
+     * @param {number} [attempt] 这是第几次尝试（2 = 第一次重写）
      */
-    async retryWithTests(q, scan, idx, failures) {
+    async retryWithTests(q, scan, idx, failures, attempt) {
       if (!Store.get('apiKey')) throw new Error('请先在「设置」里填写 API Key');
+      const n = Math.max(2, Number(attempt) || 2);
       const messages = [
-        { role: 'system', content: this.systemPrompt() + '\n\n' + RETRY_RULE },
+        { role: 'system', content: this.systemPrompt() + '\n\n' + retryRule(n) },
         {
           role: 'user',
           content: [
             this.contextFor(scan, q),
             this.questionBlock(q, idx),
-            this.testFailBlock(failures),
-            '\n这是第二次重试，请根据上面的测试失败信息改正程序，给出这一题的答案 JSON。',
+            this.testFailBlock(failures, n, q._verifySource),
+            '\n这是第 ' + n + ' 次尝试，请根据上面的失败信息改正程序，给出这一题的答案 JSON。',
           ].join('\n\n'),
         },
       ];
@@ -2286,19 +2346,27 @@
       return answer;
     },
 
-    /** 把测试失败信息整理成给模型看的块 */
-    testFailBlock(failures) {
+    /** 把验证失败信息整理成给模型看的块 */
+    testFailBlock(failures, attempt, source) {
+      const n = Math.max(2, Number(attempt) || 2);
       const list = failures && failures.length ? failures : [];
-      if (!list.length) return '【站点单元测试结果】第一次尝试没有通过测试，但没有读到具体用例，请自己复核程序。';
-      const lines = ['【站点单元测试结果：第一次尝试没有通过】'];
+      const runMode = source === 'run';
+      if (!list.length) {
+        return (
+          '【站点验证结果】第 ' + n + ' 次尝试没有通过，但没有读到具体用例，请自己复核程序（尤其是循环边界与输出的每一行）。'
+        );
+      }
+      const lines = ['【站点验证结果：第 ' + n + ' 次尝试没有通过】'];
       list.forEach((f, i) => {
         lines.push('--- 失败用例 ' + (i + 1) + ' ---');
         if (f.name) lines.push('测试名：' + f.name);
+        lines.push('失败类型：' + failKindText(f.kind || 'failed', 'zh'));
         if (f.description) lines.push('测试说明：' + f.description);
         if (f.expected) lines.push('期望输出：\n' + f.expected);
         if (f.actual) lines.push('实际输出：\n' + f.actual);
         if (f.notes) lines.push('测试备注：' + f.notes);
       });
+      if (runMode) lines.push('（这是「运行程序 + 比对输出」的结果，不是单元测试）');
       return lines.join('\n');
     },
 
@@ -2375,12 +2443,15 @@
         answers = parsed.code || parsed.selected || parsed.choice || parsed.text || '';
       }
       if (!Array.isArray(answers)) answers = [answers];
+      const type = parsed.type || q.type;
+      // 文字题是纯文本框，Markdown 记号会原样显示成星号 —— 进页面之前就剥掉
+      const texty = type === 'short' || type === 'free';
       answers = answers
         .map((a) => (typeof a === 'string' ? a : JSON.stringify(a)))
         .map((a) => a.replace(/^```[a-zA-Z]*\n?/, '').replace(/```$/, ''))
+        .map((a) => (texty ? stripMd(a) : a))
         .map((a) => (a.length < 400 && /\n/.test(a) ? a.replace(/\n+$/, '') : a));
 
-      const type = parsed.type || q.type;
       const out = {
         type,
         answers,
@@ -3043,7 +3114,50 @@
       return !!r.ok;
     },
 
+    /**
+     * 提交之前确认这道题还在当前页面上。
+     *
+     * React 重新渲染会把旧节点换掉（上面的 submitButton 就是因此每次都重新找），
+     * 所以节点掉了先按题干重新找一遍；**页面本身**换了就直接拒绝 ——
+     * 交到别人页面上是改不回来的。
+     */
+    reanchor(q) {
+      if (!q) return false;
+      if (q.container && document.contains(q.container)) return true;
+      let scan = null;
+      try {
+        scan = PageModel.scan();
+      } catch (e) {
+        scan = null;
+      }
+      const list = (scan && scan.questions) || [];
+      const want = oneLine(q.prompt || '');
+      const hit = want
+        ? list.find((o) => o.type === q.type && oneLine(o.prompt || '') === want)
+        : list.find((o, i) => o.type === q.type && i === (q._idx || 0));
+      if (!hit) return false;
+      q.container = hit.container;
+      q.editor = hit.editor || q.editor;
+      q.options = hit.options || q.options;
+      return true;
+    },
+
     async submit(q) {
+      if (!q) return { ok: false, msg: L('没有找到这道题', 'This question is gone') };
+      // 页面换了就别交：宁可不交，也不要交到别的题目上
+      if (!Nav.samePage(q)) {
+        return { ok: false, pageChanged: true, msg: Nav.changedMsg() };
+      }
+      if (!this.reanchor(q)) {
+        return {
+          ok: false,
+          pageChanged: true,
+          msg: L(
+            '这道题已经不在页面上了（页面被切换或重新渲染），已停止提交。请重新扫描后再试。',
+            'This question is no longer on the page (it was switched or re-rendered) — submission stopped. Scan again and retry.'
+          ),
+        };
+      }
       // 已经交过的题：站点把提交按钮锁死了（disabled 来自页面的 canSubmit），
       // 点它没有意义。这种时候直接跳过，不去碰按钮。
       const st = this.submitState(q);
@@ -3479,45 +3593,57 @@
     /** 从总览面板里读数字：测试卡里有「N Tests Total / N Passed / N Failed」 */
     readSummary(panel) {
       const root = panel || document.querySelector('.la0T6q_root');
-      const out = { suites: 0, tests: 0, passed: 0, failed: 0, timeout: 0, none: false };
+      const out = { suites: 0, tests: 0, passed: 0, failed: 0, timeout: 0, error: 0, none: false };
       if (!root) return out;
       const num = (s) => {
         const m = String(s || '').match(/(\d+)/);
         return m ? Number(m[1]) : 0;
+      };
+      // 徽章上可能写 "2 Failed" / "1 Timeout" / "1 Timed Out" / "1 Error"，也可能只写数字
+      const add = (el) => {
+        const t = oneLine(textOf(el) || '').toLowerCase();
+        const v = num(textOf(el));
+        if (/pass/.test(t)) out.passed += v;
+        else if (/time|\bout\b|超时/.test(t)) out.timeout += v;
+        else if (/error|exception|crash|报错/.test(t)) out.error += v;
+        else if (/fail/.test(t)) out.failed += v;
+        else if (/^\d+$/.test(t)) out.failed += v; // 只写了数字的徽章：当成失败算，宁可让用户看一眼
       };
       const total = root.querySelector('.la0T6q_testSummaryText');
       if (total) out.suites = num(textOf(total));
       root.querySelectorAll('.la0T6q_testCard').forEach((card) => {
         const tt = card.querySelector('.la0T6q_testCardTotalTests');
         if (tt) out.tests += num(textOf(tt));
-        card.querySelectorAll('.la0T6q_testCardBadge').forEach((b) => {
-          const t = oneLine(textOf(b) || '').toLowerCase();
-          const v = num(textOf(b));
-          if (/passed/.test(t)) out.passed += v;
-          else if (/failed/.test(t)) out.failed += v;
-          else if (/timeout/.test(t)) out.timeout += v;
-        });
+        card.querySelectorAll('.la0T6q_testCardBadge').forEach(add);
       });
       // 兜底：总览上的徽章也算一遍
       if (!out.tests) {
-        root.querySelectorAll('.la0T6q_testSummaryBadge').forEach((b) => {
-          const t = oneLine(textOf(b) || '').toLowerCase();
-          const v = num(textOf(b));
-          if (/passed/.test(t)) out.passed += v;
-          else if (/failed/.test(t)) out.failed += v;
-          else if (/timeout/.test(t)) out.timeout += v;
-        });
+        root.querySelectorAll('.la0T6q_testSummaryBadge').forEach(add);
         const tt = root.querySelector('.la0T6q_testSummaryText');
-        out.tests = out.passed + out.failed + out.timeout;
+        out.tests = out.passed + out.failed + out.timeout + out.error;
         if (tt && !out.suites) out.suites = num(textOf(tt));
       }
       return out;
     },
 
     /**
-     * 读出每个错题的具体信息（期望输出 / 实际输出 / 备注）。
-     * 流程：点 View Results → 等结果弹窗 → 展开每一条 FAILED → 读详情。
-     * @returns {Array<{name:string,description:string,expected:string,actual:string,notes:string}>}
+     * 一条用例属于哪种失败。
+     * 站点只用 class 和文案区分「失败 / 超时 / 报错」，认哪个算哪个，都认不出来就是答案不对。
+     */
+    kindOf(headCls, badge, name, text) {
+      const s = [headCls, badge, name].join(' ').toLowerCase();
+      if (/timeout|timed[_\s-]?out|超时/.test(s)) return 'timeout';
+      if (/error|exception|crash|报错/.test(s)) return 'error';
+      // 站点常常把一切都标成 failed：那就翻详情，看是超时、报错，还是单纯输出不对
+      if (/timed?\s*out|time\s*limit|timeout|执行超时|运行超时/i.test(text)) return 'timeout';
+      if (/traceback \(most recent call last\)|syntaxerror|nameerror|typeerror|indexerror|valueerror|keyerror|modulenotfound|indentationerror|zerodivisionerror|attributeerror|exception/i.test(text)) return 'error';
+      return 'failed';
+    },
+
+    /**
+     * 读出每个没通过用例的具体信息（期望输出 / 实际输出 / 备注）。
+     * 流程：点 View Results → 等结果弹窗 → 展开每一条没通过的 → 读详情。
+     * @returns {Array<{name:string,kind:string,description:string,expected:string,actual:string,notes:string}>}
      */
     async readFailures(timeout) {
       const out = [];
@@ -3543,10 +3669,17 @@
       const items = Array.prototype.slice.call(box.querySelectorAll('.agmXLG_testItem'));
       for (const it of items) {
         const head = it.querySelector('.agmXLG_testHeader');
-        const failed =
-          (head && head.className && /agmXLG_failed/.test(String(head.className))) ||
-          /FAILED/i.test(String(textOf(it) || ''));
-        if (!failed) continue;
+        const headCls = String((head && head.className) || '');
+        const badgeEl = it.querySelector(
+          '.agmXLG_failedBadge,.agmXLG_passedBadge,.agmXLG_timeoutBadge,.agmXLG_errorBadge'
+        );
+        const badge = oneLine((badgeEl && badgeEl.textContent) || '');
+        const nameEl = it.querySelector('.agmXLG_testName');
+        const rawName = oneLine((nameEl && nameEl.textContent) || '');
+
+        // 通过的用例不用展开，也别混进失败列表
+        if (/agmXLG_passed/.test(headCls) || /^PASSED/i.test(badge)) continue;
+        if (/PASSED/i.test(rawName) && !/FAILED|TIMEOUT|ERROR|TIMED/i.test(rawName)) continue;
 
         const icon = it.querySelector('.agmXLG_expandIcon');
         if (icon) {
@@ -3566,13 +3699,12 @@
         });
 
         let name = rows['Name'] || '';
-        if (!name) {
-          name = oneLine((it.querySelector('.agmXLG_testName') || {}).textContent || '')
-            .replace(/(FAILED|PASSED|TIMEOUT)$/i, '')
-            .trim();
-        }
+        if (!name) name = rawName.replace(/(FAILED|PASSED|TIMEOUT|TIMED\s*OUT|ERROR)\s*$/i, '').trim();
+        // 展开之后才读正文：超时和报错的线索就藏在 Description / Notes 里
+        const text = String(textOf(it) || '');
         out.push({
           name: name,
+          kind: this.kindOf(headCls, badge, rawName, text),
           description: rows['Description'] || '',
           expected: rows['Expected'] || '',
           actual: rows['Actual'] || '',
@@ -3580,6 +3712,17 @@
         });
       }
       return out;
+    },
+
+    /** 一句话说清这次跑出来几种问题（超时和报错要单独说出来，不能都算「失败」） */
+    describe(summary) {
+      const s = summary || {};
+      const parts = [];
+      if (s.failed) parts.push(L(`${s.failed} 个答案不对`, `${s.failed} wrong output`));
+      if (s.timeout) parts.push(L(`${s.timeout} 个超时`, `${s.timeout} timed out`));
+      if (s.error) parts.push(L(`${s.error} 个运行出错`, `${s.error} errored`));
+      if (!parts.length) return '';
+      return parts.join(L('、', ', '));
     },
 
     /** 把站点的两个面板都关掉（不然会挡住 IDE，后面的提交点不到） */
@@ -3620,18 +3763,359 @@
       if (!this.available()) return { state: 'none', msg: 'no-button' };
       const run = await this.run(timeout);
       if (!run.ok) return { state: 'error', msg: run.reason || 'run-failed' };
-      const summary = run.summary || { tests: 0, passed: 0, failed: 0, timeout: 0 };
+      const summary = run.summary || { tests: 0, passed: 0, failed: 0, timeout: 0, error: 0 };
       if (!summary.tests) {
         this.close();
         return { state: 'none', summary };
       }
-      if (!summary.failed && !summary.timeout) {
+      // 三种都算没过：答案不对、跑超时、运行出错
+      const bad = (summary.failed || 0) + (summary.timeout || 0) + (summary.error || 0);
+      if (!bad) {
         this.close();
         return { state: 'passed', summary };
       }
       const failures = await this.readFailures();
       this.close();
-      return { state: 'failed', summary, failures };
+      return { state: 'failed', summary, failures, msg: this.describe(summary) };
+    },
+  };
+
+  /* ============================ 8.7 用 Run code 做兜底验证 ============================ */
+  /**
+   * 有些编程题页面上没有橙色的「Tests」按钮（不是每道题都配了单元测试），
+   * 以前这种情况插件就直接交上去了 —— 等于没验。
+   *
+   * 这里换一条路：点 IDE 左上角蓝灰色的「Run code」把程序真的跑一遍，
+   * 再把运行输出和课程正文里写的「期望输出」对一下。
+   *
+   * 输出读哪里（2026-12 真页实测）：xterm 用 canvas 画字，`.xterm-rows` 是空的，
+   * 但 `.xterm .live-region`（aria-live 播报区）里有**完整 stdout，带换行**。
+   * 读不到时退到无障碍树（只有可见行）和 `.xterm-rows` 的文本。
+   *
+   * 期望输出读哪里：课程正文 `[data-testid="lesson-body-editor"]` 里
+   * “... the console should display:” 后面紧跟的那个 `<pre>`。
+   */
+  const Runner = {
+    /** 蓝灰色的「Run code」按钮 */
+    runButton() {
+      return document.querySelector('[aria-label="Run code"]');
+    },
+
+    available() {
+      try {
+        return !!this.runButton();
+      } catch (e) {
+        return false;
+      }
+    },
+
+    async waitAvailable(timeout) {
+      const t0 = Date.now();
+      while (Date.now() - t0 < (timeout || 3000)) {
+        if (this.available()) return true;
+        await sleep(250);
+      }
+      return false;
+    },
+
+    /** 运行前/运行中会出现的噪音行 */
+    NOISE: /^(?:initializing project.*|please be patient.*|running\.{0,3}|compiling\.{0,3}|building\.{0,3}|starting\.{0,3})$/i,
+
+    /** 控制台里的原始文本（保留换行） */
+    output() {
+      // ① aria-live 播报区：内容最全
+      const live = document.querySelector('.xterm .live-region') || document.querySelector('.live-region');
+      const fromLive = this.clean(live && live.textContent);
+      if (fromLive) return fromLive;
+
+      // ② 无障碍树：只有渲染过的行，按 aria-posinset 排一下
+      const tree = document.querySelector('.xterm .xterm-accessibility-tree') || document.querySelector('.xterm-accessibility-tree');
+      if (tree) {
+        const rows = Array.prototype.slice.call(tree.querySelectorAll('[role="listitem"], div'));
+        const txt = rows
+          .filter((r) => String(r.textContent || '').trim())
+          .sort((a, b) => (Number(a.getAttribute('aria-posinset')) || 0) - (Number(b.getAttribute('aria-posinset')) || 0))
+          .map((r) => String(r.textContent || ''))
+          .join('\n');
+        const cleaned = this.clean(txt);
+        if (cleaned) return cleaned;
+      }
+
+      // ③ 兜底：控制台容器里每一行的文本
+      const box = document.querySelector('[class*="consoleContainer" i]');
+      if (box) {
+        const rows = Array.prototype.slice.call(box.querySelectorAll('.xterm-rows > div'));
+        const cleaned = this.clean(rows.map((r) => String(r.textContent || '')).join('\n'));
+        if (cleaned) return cleaned;
+      }
+      return '';
+    },
+
+    clean(s) {
+      const t = String(s == null ? '' : s).replace(/\r\n?/g, '\n');
+      return t
+        .split('\n')
+        .map((l) => l.replace(/\s+$/, ''))
+        .join('\n')
+        .replace(/^\n+/, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    },
+
+    /** 比对用：去掉空行、行尾空格和加载态噪音 */
+    payload(text) {
+      return String(text == null ? '' : text)
+        .replace(/\r\n?/g, '\n')
+        .split('\n')
+        .map((l) => l.replace(/[ \t]+/g, ' ').trim())
+        .filter((l) => l && !this.NOISE.test(l))
+        .join('\n');
+    },
+
+    /** 逐行严格比对：多一行、少一行、差一个字符都算不一致（宁可让用户看一眼） */
+    same(a, b) {
+      const A = this.payload(a).split('\n').filter(Boolean);
+      const B = this.payload(b).split('\n').filter(Boolean);
+      if (!A.length || !B.length || A.length !== B.length) return false;
+      for (let i = 0; i < A.length; i++) if (A[i] !== B[i]) return false;
+      return true;
+    },
+
+    /** 课程正文里写的期望输出 */
+    expected() {
+      const body =
+        document.querySelector('[data-testid="lesson-body-editor"]') ||
+        document.querySelector('[data-testid="lesson-body"]') ||
+        PageModel.scope ||
+        document.body;
+      if (!body) return '';
+      const pres = Array.prototype.slice.call(body.querySelectorAll('pre')).filter((p) => isVisible(p) && String(p.textContent || '').trim());
+      if (!pres.length) return '';
+
+      // 正文里的引导句：「… the console should display:」/「你的程序应该输出：」
+      const want = /(?:should\s+(?:display|print|output|show|look|give|produce|read)|expected\s+output|console\s+output|应该(?:输出|打印|显示)|应当(?:输出|打印|显示)|期望输出)/i;
+      let anchor = null;
+      try {
+        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT, null, false);
+        while (walker.nextNode()) {
+          const t = walker.currentNode.nodeValue || '';
+          if (want.test(t)) {
+            anchor = walker.currentNode.parentElement;
+            break;
+          }
+        }
+      } catch (e) {
+        anchor = null;
+      }
+      if (anchor) {
+        const hit = pres.find((p) => (anchor.compareDocumentPosition(p) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+        if (hit) return this.clean(textOf(hit));
+      }
+      // 找不到引导句：正文里最后一个 <pre> 通常就是期望输出
+      return this.clean(textOf(pres[pres.length - 1]));
+    },
+
+    isLoading(text) {
+      return /initializing project|please be patient/i.test(String(text || ''));
+    },
+
+    /** 点 Run，等输出稳定下来（连续两次读到同一段就算跑完了） */
+    async run(timeout) {
+      const btn = this.runButton();
+      if (!btn) return { ok: false, reason: 'no-button' };
+      const limit = timeout || 30000;
+      const before = this.payload(this.output());
+      try {
+        btn.click();
+      } catch (e) {
+        return { ok: false, reason: 'click-failed' };
+      }
+
+      const t0 = Date.now();
+      let text = '';
+      let last = before;
+      let stable = 0;
+      let settled = false;
+      while (Date.now() - t0 < limit) {
+        await sleep(400);
+        text = this.output();
+        if (text && text === last) {
+          stable++;
+          if (stable >= 2) {
+            settled = true;
+            break;
+          }
+        } else {
+          stable = 0;
+        }
+        last = text;
+      }
+      const ms = Date.now() - t0;
+      if (!text || !this.payload(text)) return { ok: false, reason: this.isLoading(text) ? 'timeout' : 'empty', text, ms };
+      if (!settled) return { ok: false, reason: 'timeout', text, ms };
+      return { ok: true, text, ms };
+    },
+
+    /**
+     * 跑一遍 + 比对。
+     * @returns {{state:'passed'|'failed'|'none'|'error', kind?:string, failures?:Array, expected?:string, actual?:string, msg?:string}}
+     */
+    async verify(timeout) {
+      if (!this.available()) return { state: 'none', msg: 'no-button' };
+      const exp = this.expected();
+      const run = await this.run(timeout);
+      const got = this.payload((run && run.text) || '');
+
+      if (!run.ok) {
+        if (run.reason === 'click-failed' || run.reason === 'no-button') {
+          return { state: 'error', msg: run.reason };
+        }
+        const kind = run.reason === 'timeout' ? 'timeout' : 'error';
+        return {
+          state: 'failed',
+          kind: kind,
+          expected: exp,
+          actual: got,
+          failures: [
+            {
+              name: L('运行程序', 'Run the program'),
+              kind: kind,
+              description:
+                run.reason === 'timeout'
+                  ? L('程序跑了很久都没有停下来（可能死循环或还在等输入）', 'The program kept running and never stopped (infinite loop, or waiting for input?)')
+                  : L('点了 Run 之后没读到任何输出（程序没跑起来，或控制台没渲染出来）', 'Nothing appeared after clicking Run (the program did not start, or the console did not render)'),
+              expected: exp,
+              actual: got || L('（没有输出）', '(no output)'),
+            },
+          ],
+        };
+      }
+
+      // 程序自己抛了异常：不管是哪里不对，先按「运行出错」处理
+      if (/Traceback \(most recent call last\)|^\s*(?:[A-Za-z_]*Error|Exception)\b.*$/im.test(got)) {
+        return {
+          state: 'failed',
+          kind: 'error',
+          expected: exp,
+          actual: got,
+          failures: [
+            {
+              name: L('运行程序', 'Run the program'),
+              kind: 'error',
+              description: L('程序抛了异常，还没跑完就停了', 'The program raised an exception and stopped'),
+              expected: exp,
+              actual: got,
+            },
+          ],
+        };
+      }
+
+      if (!exp) {
+        // 正文里没写期望输出：比不出来，不猜，交给用户确认
+        return { state: 'none', msg: 'no-expected', expected: '', actual: got };
+      }
+
+      if (this.same(got, exp)) return { state: 'passed', kind: 'run', expected: exp, actual: got };
+
+      return {
+        state: 'failed',
+        kind: 'failed',
+        expected: exp,
+        actual: got,
+        failures: [
+          {
+            name: L('运行输出', 'Run output'),
+            kind: 'failed',
+            description: L('程序跑完了，但输出和课程里写的不一致', 'The program finished, but the output differs from what the lesson says'),
+            expected: exp,
+            actual: got,
+          },
+        ],
+      };
+    },
+  };
+
+  /* ============================ 8.8 页面切换守卫 ============================ */
+  /**
+   * 流程跑到一半，用户点了侧栏里的另一个条目 —— 页面换了，
+   * 但插件手里的题目节点还是上一页的。
+   *
+   * 以前这种时候 `findSubmitButtons` 会退到 `document.body` 去找按钮，
+   * 于是可能把这道题的答案点进**新页面**的提交框，交出去就改不回来了。
+   *
+   * 这里记一个「页面指纹」，每个循环都跟它比一次；一旦变了就停下，
+   * 由用户重新扫描再继续。
+   */
+  const Nav = {
+    _hooked: false,
+    _seq: 0,
+
+    mark() {
+      try {
+        return location.pathname + (location.search || '');
+      } catch (e) {
+        return '';
+      }
+    },
+
+    /** 站点是 SPA：换页只走 history，不会触发 load，所以得自己拦一下 */
+    hook() {
+      if (this._hooked) return;
+      this._hooked = true;
+      ['pushState', 'replaceState'].forEach((name) => {
+        try {
+          const orig = history[name];
+          if (typeof orig !== 'function') return;
+          history[name] = function () {
+            const r = orig.apply(this, arguments);
+            Nav._seq++;
+            return r;
+          };
+        } catch (e) {
+          /* 某些页面把 history 冻住了，忽略 */
+        }
+      });
+      try {
+        window.addEventListener('popstate', () => {
+          Nav._seq++;
+        });
+      } catch (e) {
+        /* ignore */
+      }
+    },
+
+    /** 流程开始：记下当前页面 */
+    begin() {
+      this.hook();
+      return { mark: this.mark(), seq: this._seq };
+    },
+
+    /** 从 begin() 到现在，页面换了没有 */
+    changed(from) {
+      if (!from) return false;
+      return from.mark !== this.mark();
+    },
+
+    /** 把这道题绑到抓它的那一页上 */
+    tag(q) {
+      if (!q) return q;
+      this.hook();
+      q._pageMark = this.mark();
+      return q;
+    },
+
+    /** 这道题还在不在原来那一页 */
+    samePage(q) {
+      if (!q || !q._pageMark) return true;
+      return q._pageMark === this.mark();
+    },
+
+    /** 给用户看的话 */
+    changedMsg() {
+      return L(
+        '页面已经切换，流程已停止（避免把答案交到别的页面上）。回到原来那一页重新扫描即可继续。',
+        'The page changed, so the flow stopped to avoid turning answers in on another page. Go back and scan again to continue.'
+      );
     },
   };
 
@@ -3730,7 +4214,8 @@
     stopMark: 0, // 每按一次「停止」加一，长流程靠它判断用户是不是中途叫停了
     chat: [],
     mounted: false,
-    testGate: null, // 正在等用户拍板（Test 没通过，要不要让 AI 重写）
+    testGate: null, // 正在等用户拍板（验证没通过：要不要让 AI 再改一版）
+    reviewGate: null, // 正在等用户确认（交出去之前看一眼，文字题还能改）
   };
 
   function rgba(color, alpha) {
@@ -3951,6 +4436,12 @@
 .test-details > summary { cursor: pointer; color: var(--jm-primary); user-select: none; }
 .test-fail { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--jm-border); }
 .tf-name { font-family: "Roboto Mono", ui-monospace, monospace; font-weight: 600; color: var(--jm-text); word-break: break-all; }
+.tf-kind {
+  display: inline-block; margin-top: 3px; padding: 0 6px; border-radius: 999px;
+  font-size: 10.5px; line-height: 16px; background: var(--jm-border); color: var(--jm-text-2);
+}
+.tf-kind.timeout { background: rgba(225,117,55,.16); color: #b45309; }
+.tf-kind.error { background: rgba(220,38,38,.14); color: var(--jm-error); }
 .tf-desc { color: var(--jm-muted); margin-top: 2px; }
 .tf-row { margin-top: 4px; }
 .tf-label { color: var(--jm-muted); }
@@ -3960,6 +4451,23 @@
   font-size: 11px; color: var(--jm-text); max-height: 170px; overflow: auto;
 }
 .test-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+/* 交出去之前先看一眼：文字题可以直接改 */
+.review-box {
+  border: 1px solid var(--jm-primary-border); border-radius: 10px; padding: 7px 8px; margin-bottom: 8px;
+  background: var(--jm-chip);
+}
+.review-head { font-size: 11.5px; font-weight: 600; color: var(--jm-primary); margin-bottom: 5px; }
+.review-area {
+  width: 100%; box-sizing: border-box; display: block; min-height: 76px; max-height: 260px; resize: vertical;
+  border: 1px solid var(--jm-border); border-radius: 8px; background: var(--jm-code-bg); color: var(--jm-text);
+  font-family: "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.55;
+  padding: 6px 7px;
+}
+.review-area:focus { outline: none; border-color: var(--jm-primary); }
+.review-area[readonly] { color: var(--jm-text-2); opacity: .85; }
+.review-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.review-note { font-size: 11px; color: var(--jm-muted); margin-top: 5px; }
+.review-note.warn { color: var(--jm-error); }
 .spacer { flex: 1 1 auto; }
 .msg { font-size: 11px; color: var(--jm-muted); }
 .msg.ok { color: var(--jm-success); }
@@ -4892,12 +5400,18 @@ details.adv .adv-body { padding-top: 6px; }
       } else if (q.submitStatus === 'error') {
         st.className = 'msg err';
         st.textContent = L('提交失败', 'submit failed');
+      } else if (q.review && q.review.waiting) {
+        st.className = 'msg err';
+        st.textContent = L('等你确认后提交', 'waiting for your review');
+      } else if (q.testResult && q.testResult.state === 'running') {
+        st.className = 'msg';
+        st.textContent = L('验证中', 'verifying');
       } else if (q.testResult && q.testResult.state === 'failed' && q.testResult.waiting) {
         st.className = 'msg err';
-        st.textContent = L('Test 没通过·等你确认', 'tests failed — your call');
+        st.textContent = L('验证没通过·等你确认', 'did not pass — your call');
       } else if (q.testResult && q.testResult.state === 'passed') {
         st.className = 'msg ok';
-        st.textContent = L('Test 通过', 'tests passed');
+        st.textContent = q.testResult.source === 'run' ? L('运行通过', 'run ok') : L('Test 通过', 'tests passed');
       } else if (q.status === 'running') st.innerHTML = '<span class="spin"></span>';
       else if (q.status === 'done') {
         st.className = 'msg ok';
@@ -4977,27 +5491,33 @@ details.adv .adv-body { padding-top: 6px; }
         }
       }
 
-      // Test 二次验证的结果：错误详情可以展开，下面是让用户拍板的按钮
-      if (q.testResult) {
+      // 验证结果（站点的 Test，或没有 Test 时的「Run + 比对输出」）
+      if (q.testResult && q.testResult.state !== 'running') {
         const tr = q.testResult;
         const sum = tr.summary || {};
         const fails = tr.failures || [];
+        const viaRun = tr.source === 'run';
+        const tryNo = Math.max(1, Number(tr.attempt) || 1);
         const box = document.createElement('div');
         box.className = 'test-box' + (tr.state === 'passed' ? ' ok' : tr.state === 'failed' ? ' bad' : '');
 
         const head = document.createElement('div');
         head.className = 'test-head';
         if (tr.state === 'passed') {
-          head.textContent = L(`Test 通过（${sum.tests || 0} 个用例）`, `Tests passed (${sum.tests || 0} case(s))`);
+          head.textContent = viaRun
+            ? L(`运行输出和课程里写的一致（第 ${tryNo} 次尝试）`, `Run output matches the lesson (attempt #${tryNo})`)
+            : L(`Test 全部通过（${sum.tests || 0} 个用例，第 ${tryNo} 次尝试）`, `All tests passed (${sum.tests || 0} case(s), attempt #${tryNo})`);
         } else if (tr.state === 'failed') {
-          head.textContent = L(
-            `Test 没通过：${sum.failed || 0} 个用例失败${tr.attempt > 1 ? '（第二次尝试）' : ''}`,
-            `Tests failed: ${sum.failed || 0} case(s)${tr.attempt > 1 ? ' (attempt #2)' : ''}`
-          );
+          const what = Testers.describe(sum) || L(`${fails.length} 个用例没通过`, `${fails.length} case(s) did not pass`);
+          head.textContent = viaRun
+            ? L(`运行验证没通过：${what}（第 ${tryNo} 次尝试）`, `Run check failed: ${what} (attempt #${tryNo})`)
+            : L(`验证没通过：${what}（第 ${tryNo} 次尝试）`, `Verification failed: ${what} (attempt #${tryNo})`);
         } else if (tr.state === 'none') {
-          head.textContent = L('这一题没有可用的 Test 验证', 'No tests available for this one');
+          head.textContent = viaRun
+            ? L('这一题课程里没写期望输出，没法自动比对', 'The lesson has no expected output, so nothing to compare against')
+            : L('这一题没有可用的 Test 验证', 'No tests available for this one');
         } else {
-          head.textContent = L('Test 验证没跑起来', 'Could not run the tests');
+          head.textContent = L('验证没跑起来', 'Could not run the verification');
         }
         box.appendChild(head);
 
@@ -5015,6 +5535,11 @@ details.adv .adv-body { padding-top: 6px; }
             nm.className = 'tf-name';
             nm.textContent = f.name || L('（未命名用例）', '(unnamed case)');
             one.appendChild(nm);
+            // 超时和运行出错要单独标出来：这三种的处理方式不一样
+            const kind = document.createElement('span');
+            kind.className = 'tf-kind ' + (f.kind || 'failed');
+            kind.textContent = failKindLabel(f.kind);
+            one.appendChild(kind);
             if (f.description) {
               const d = document.createElement('div');
               d.className = 'tf-desc';
@@ -5049,7 +5574,8 @@ details.adv .adv-body { padding-top: 6px; }
           if (tr.canRetry) {
             const bRetry = document.createElement('button');
             bRetry.className = 'btn primary';
-            bRetry.textContent = L('让 AI 重写（第二次尝试）', 'Let AI rewrite (attempt #2)');
+            const nth = Math.max(1, (Number(tr.attempt) || 1)); // 下一次是第几次重写
+            bRetry.textContent = L(`让 AI 再改一版（第 ${nth} 次重写）`, `Let AI rewrite (retry #${nth})`);
             bRetry.addEventListener('click', () => Actions.resolveTestDecision('retry'));
             row.appendChild(bRetry);
           }
@@ -5066,9 +5592,67 @@ details.adv .adv-body { padding-top: 6px; }
           box.appendChild(row);
           const hint = document.createElement('div');
           hint.className = 'hint';
-          hint.textContent = L('答错就改不了了，所以这一步等你拍板。', 'Once submitted you cannot change it — so this step waits for you.');
+          hint.textContent = tr.canRetry
+            ? L(
+                `答错就改不了了，所以这一步等你拍板。还能再改 ${tr.retryLeft || 0} 次。`,
+                `Once submitted you cannot change it, so this step waits for you. ${tr.retryLeft || 0} rewrite(s) left.`
+              )
+            : L(
+                '答错就改不了了，所以这一步等你拍板。重写次数已经用完，可以自己改程序再点「直接提交」。',
+                'Once submitted you cannot change it, so this step waits for you. Rewrites are used up — edit the code yourself, then submit.'
+              );
           box.appendChild(hint);
         }
+        card.appendChild(box);
+      }
+
+      // 交出去之前先看一眼：文字题可以直接改，改完点「确认提交」
+      // 确认过之后就不再占地方了 —— 上面的答案块显示的就是最终交出去的那份
+      if (q.review && q.review.waiting) {
+        const rv = q.review;
+        const box = document.createElement('div');
+        box.className = 'review-box';
+
+        const head = document.createElement('div');
+        head.className = 'review-head';
+        head.textContent = rv.editable
+          ? L('交出去之前先看一遍：可以直接在这里改', 'Check it before it goes in — edit it right here')
+          : L('按设置，提交前先等你确认', 'You asked to confirm before submitting');
+        box.appendChild(head);
+
+        const area = document.createElement('textarea');
+        area.className = 'review-area';
+        const body = String(rv.text || '');
+        area.rows = Math.min(14, Math.max(3, body.split('\n').length + 1));
+        area.value = body;
+        area.readOnly = !rv.editable;
+        area.spellcheck = false;
+        area.addEventListener('input', () => {
+          rv.text = area.value;
+        });
+        box.appendChild(area);
+
+        const row = document.createElement('div');
+        row.className = 'review-actions';
+        const bOk = document.createElement('button');
+        bOk.className = 'btn primary';
+        bOk.textContent = L('确认提交', 'Submit');
+        bOk.addEventListener('click', () => Actions.resolveReview('submit', area.value));
+        row.appendChild(bOk);
+        const bSkip = document.createElement('button');
+        bSkip.className = 'btn ghost';
+        bSkip.textContent = L('先不提交', "Don't submit");
+        bSkip.addEventListener('click', () => Actions.resolveReview('skip', area.value));
+        row.appendChild(bSkip);
+        box.appendChild(row);
+
+        const note = document.createElement('div');
+        note.className = 'review-note';
+        note.textContent = rv.editable
+          ? L('交出去就改不了了。改了字也没关系，点「确认提交」时会先把新内容写回页面。', 'Once it goes in you cannot change it. Edits here are written back to the page when you confirm.')
+          : L('交出去就改不了了，所以这一步等你点一下。', 'Once it goes in you cannot change it, so this step waits for your click.');
+        box.appendChild(note);
+
         card.appendChild(box);
       }
 
@@ -5349,7 +5933,16 @@ details.adv .adv-body { padding-top: 6px; }
           <div class="hint" style="margin:4px 0 0">${L('代码写进编辑器后，等这么久再点提交（3~10 秒）。用于防止程序还没同步就提交，导致站点弹提示框。', 'After the code is written into the editor, wait this long before submitting (3–10 s). It keeps the site from popping up a warning because the program had not synced yet.')}</div>
         </div>
         <label class="check"><input type="checkbox" data-k="testVerify" ${cfg.testVerify !== false ? 'checked' : ''}/> ${L('代码题用站点的 Test 二次验证', 'Verify code with the site’s Tests')}</label>
-        <div class="hint" style="margin:-2px 0 8px">${L('写完代码先点一下 IDE 里橙色的「Tests」按钮：全过就照常提交；有错就把错误详情摊给你看，等你点「让 AI 重写」还是「直接提交」。关掉能省下跑测试的时间。', 'After the code is written, the orange “Tests” button in the IDE is clicked for you: if everything passes it submits as usual; if something fails, the error details are shown and you choose “let AI rewrite” or “submit anyway”. Turning it off saves the time spent running tests.')}</div>
+        <div class="hint" style="margin:-2px 0 8px">${L('写完代码先点一下 IDE 里橙色的「Tests」按钮：全过就照常提交；有错就把错误详情摊给你看，等你点「让 AI 再改一版」还是「直接提交」。没有 Tests 按钮的题会改用 IDE 的「Run code」跑一遍，再跟课程里写的期望输出比对。关掉能省下跑测试的时间。', 'After the code is written, the orange “Tests” button in the IDE is clicked for you: if everything passes it submits as usual; if something fails, the error details are shown and you choose “let AI rewrite” or “submit anyway”. Questions without a Tests button are run through the IDE’s “Run code” and compared with the expected output in the lesson. Turning it off saves the time spent running tests.')}</div>
+        <div class="field">
+          <label>${L('代码题最多重写几次', 'Max code rewrites')}</label>
+          <input type="number" step="1" min="1" max="6" data-k="codeRetryMax" value="${Number(cfg.codeRetryMax) || 3}" />
+          <div class="hint" style="margin:4px 0 0">${L('每一次重写都会把上一次的失败信息（期望输出 / 实际输出 / 超时或报错）一起交给模型（1~6 次，默认 3）。次数用完就只让你自己改。', 'Every rewrite gets the previous failure (expected / actual output, timeout or error) passed to the model (1–6, default 3). When they run out, only you can edit the code.')}</div>
+        </div>
+        <label class="check"><input type="checkbox" data-k="reviewText" ${cfg.reviewText !== false ? 'checked' : ''}/> ${L('文字题提交前先给我看一遍（可以直接改）', 'Show text answers before turning them in (editable)')}</label>
+        <div class="hint" style="margin:-2px 0 8px">${L('简答 / 自由回答题主观性强、交出去又改不回来，所以默认先停下来：卡片上给一个能改的文本框，你点「确认提交」才交。', 'Short-answer / free-response questions are subjective and cannot be changed once submitted, so the flow stops first: the card shows an editable box and only submits after you confirm.')}</div>
+        <label class="check"><input type="checkbox" data-k="confirmSubmit" ${cfg.confirmSubmit ? 'checked' : ''}/> ${L('提交任何内容前都先让我确认一下', 'Confirm before submitting anything')}</label>
+        <div class="hint" style="margin:-2px 0 8px">${L('选择题、填空题、代码题也算：插件填好后停下来等你点「确认提交」。', 'Applies to multiple choice, fill-in-the-blank and code too: the plugin fills everything in and waits for your click.')}</div>
 
         <details class="adv">
           <summary>${L('高级设置', 'Advanced')}</summary>
@@ -5495,6 +6088,11 @@ details.adv .adv-body { padding-top: 6px; }
       put('codeWaitSec', Math.max(3, Math.min(10, Number(read('codeWaitSec')) || 5)));
       const testVerify = read('testVerify');
       if (testVerify !== undefined) put('testVerify', !!testVerify);
+      put('codeRetryMax', Math.max(1, Math.min(6, Number(read('codeRetryMax')) || 3)));
+      const reviewText = read('reviewText');
+      if (reviewText !== undefined) put('reviewText', !!reviewText);
+      const confirmSubmit = read('confirmSubmit');
+      if (confirmSubmit !== undefined) put('confirmSubmit', !!confirmSubmit);
       put('contextChars', Number(read('contextChars')) || 6000);
       put('language', read('language'));
       put('outputLangCustom', read('outputLangCustom'));
@@ -5532,6 +6130,11 @@ details.adv .adv-body { padding-top: 6px; }
         scan = PageModel.scan();
       }
       App.scan = scan;
+      // 每道题记下「它是在哪一页抓到的」：流程中途换了页面就不许再提交
+      (scan.questions || []).forEach((q, i) => {
+        q._idx = i;
+        Nav.tag(q);
+      });
       UI.renderQuestions();
       const n = scan.questions.length;
       const kinds = {
@@ -5556,6 +6159,7 @@ details.adv .adv-body { padding-top: 6px; }
     async solveOne(q) {
       if (App.busy) return;
       if (!this.ensureKey()) return;
+      if (!q._pageMark) Nav.tag(q);
       App.busy = true;
       UI.setStopVisible(true);
       q.status = 'running';
@@ -5595,6 +6199,7 @@ details.adv .adv-body { padding-top: 6px; }
       LLM.abort();
       // 正在等用户拍板的话，别让人干等：按「停下」处理
       this.resolveTestDecision('stop');
+      this.resolveReview('stop');
       App.busy = false;
       App.stopMark++;
       this.setBusy(false);
@@ -5728,44 +6333,59 @@ details.adv .adv-body { padding-top: 6px; }
       }
     },
 
-    /* ------------------------- Test 二次验证 ------------------------- */
+    /* ------------------------- 提交前的验证与确认 ------------------------- */
 
     /**
-     * 代码题写完之后，跑一遍站点 IDE 里的 Test（橙色按钮）做二次验证。
+     * 跑一遍站点的验证。
      *
-     * 关掉开关 / 不是代码题 / 这一页没有配测试 → 直接放行，不耽误时间。
+     * 两条路，按页面能提供什么来选：
+     *   ① 有橙色「Tests」按钮 → 跑单元测试，失败能读到期望/实际输出（最准）
+     *   ② 没有 Tests 按钮（有些编程题不配测试）→ 点「Run code」跑一遍，
+     *      再跟课程正文里写的期望输出比对
+     * 两条都不通才算「没验」，那种情况不会静默提交，会停下来问用户。
      */
     async verifyCode(q) {
       if (!Store.get('testVerify')) return { state: 'off' };
       if (!q || q.type !== 'code') return { state: 'off' };
-      // IDE 是异步挂载的，等它一会儿再决定能不能验证
-      if (!(await Testers.waitAvailable(5000))) return { state: 'none' };
-      UI.status(L('正在跑站点的 Test 验证…', 'Running the site’s Tests…'), 'busy');
-      const v = await Testers.verify();
-      if (v.state === 'passed') {
-        UI.status(L('Test 通过', 'Tests passed'));
-      } else if (v.state === 'failed') {
-        UI.status(L('Test 没通过', 'Tests failed'), 'err');
+
+      if (await Testers.waitAvailable(4000)) {
+        UI.status(L('正在跑站点的 Tests 验证…', 'Running the site’s Tests…'), 'busy');
+        const v = await Testers.verify();
+        v.source = 'tests';
+        return v;
       }
-      return v;
+
+      if (await Runner.waitAvailable(2500)) {
+        UI.status(L('这一题没有 Tests 按钮，改为运行程序比对输出…', 'No Tests button here — running the program and comparing the output…'), 'busy');
+        const v = await Runner.verify();
+        v.source = 'run';
+        return v;
+      }
+
+      return { state: 'none', source: 'none', msg: 'no-tools' };
     },
 
     /**
-     * 把测试失败摊给用户看，**等用户拍板**再继续。
+     * 把失败摊给用户看，**等用户拍板**再继续。
      * 不自动重试：答错了就交出去改不回来，所以这一步必须由人来定。
      *
+     * @param {number} [attempt] 这次跑的是第几次尝试（1 = 首次生成的程序）
      * @returns {Promise<'retry'|'submit'|'skip'|'stop'>}
      */
-    askTestDecision(q, v, opts) {
-      const final = !!(opts && opts.final);
-      const prev = q.testResult || {};
+    askTestDecision(q, v, attempt) {
+      const max = Math.min(6, Math.max(1, Number(Store.get('codeRetryMax')) || 3));
+      const n = Math.max(1, Number(attempt) || 1);
+      const retriesUsed = Math.max(0, n - 1); // 已经重写了几次
+      const left = Math.max(0, max - retriesUsed);
       q.testResult = {
         state: 'failed',
+        source: v.source || 'tests',
         summary: v.summary || {},
         failures: v.failures || [],
-        attempt: final ? 2 : (prev.attempt || 1),
+        attempt: n,
+        retryLeft: left,
         waiting: true,
-        canRetry: !final,
+        canRetry: left > 0,
       };
       UI.setTab('solve');
       try {
@@ -5774,13 +6394,15 @@ details.adv .adv-body { padding-top: 6px; }
         /* ignore */
       }
       UI.refreshCard(q);
-      UI.status(L('Test 没通过：等你确认怎么处理', 'Tests failed — waiting for your call'), 'err');
+      const what = v.msg || Testers.describe(v.summary) || L('有没通过的用例', 'something did not pass');
+      UI.status(L('验证没通过：等你确认怎么处理', 'Verification failed — waiting for your call'), 'err');
       UI.toast(
-        L('Test 没通过：展开卡片上的错误详情，然后选「让 AI 重写」或「直接提交」', 'Tests failed: open the error details on the card, then retry or submit'),
+        L('没通过（' + what + '）：展开卡片上的详情，然后选「让 AI 再改一版」或「直接提交」', 'Did not pass (' + what + '): open the details on the card, then rewrite or submit') +
+          (left ? '' : L('（重写次数已用完）', ' (no rewrites left)')),
         7000
       );
       return new Promise((resolve) => {
-        App.testGate = { qid: q.id, resolve: resolve, final: final };
+        App.testGate = { qid: q.id, resolve: resolve, attempt: n };
       });
     },
 
@@ -5798,63 +6420,211 @@ details.adv .adv-body { padding-top: 6px; }
     },
 
     /**
-     * 填入代码 → 跑 Test 二次验证 → 失败时等用户确认 → 重写一次 → 再验一次。
+     * 交出去之前停下来，让用户看一眼。
      *
-     * @returns {{ok:boolean, msg?:string, skipSubmit?:boolean, verify?:object}}
+     * 文字题主观性强、交出去又改不回来，所以卡片上给一个**可以直接改**的文本框；
+     * 改完点「确认提交」，改过的文字会写回页面再提交。
+     * 其它题型（用户打开了「提交前都确认」）只做确认，不给改。
+     *
+     * @returns {Promise<{choice:'submit'|'skip'|'stop', text:string}>}
      */
-    async applyWithVerify(q, scan, idx) {
-      const r = await Appliers.apply(q);
-      if (!r.ok) return { ok: false, msg: r.msg };
-      if (q.type !== 'code' || !Store.get('testVerify')) return { ok: true, msg: r.msg };
-
-      // Test 跑的是服务器上的代码，先等页面把代码同步过去
-      await Appliers.waitCodeSettled(q);
-      const v = await this.verifyCode(q);
-      if (v.state !== 'failed') return { ok: true, msg: r.msg, verify: v };
-
-      // 失败：把错误摊开，让用户决定（不自动重试）
-      const choice = await this.askTestDecision(q, v);
-      if (choice === 'stop' || choice === 'skip') {
-        q.testResult = Object.assign({}, q.testResult || {}, { waiting: false });
-        UI.refreshCard(q);
-        return { ok: true, msg: r.msg, verify: v, skipSubmit: true };
+    askReview(q, opts) {
+      const editable = !!(opts && opts.editable);
+      const text = ((q.answer && q.answer.answers) || []).join('\n\n');
+      q.review = { waiting: true, editable: editable, text: text };
+      UI.setTab('solve');
+      try {
+        UI.setCollapsed(false);
+      } catch (e) {
+        /* ignore */
       }
+      UI.refreshCard(q);
+      const msg = editable
+        ? L('文字题先给你看一眼：可以直接改，改完点「确认提交」', 'Text answer ready — edit it on the card, then confirm')
+        : L('按设置，提交前先等你确认', 'You asked to confirm before submitting');
+      UI.status(msg, 'busy');
+      UI.toast(msg, 6000);
+      return new Promise((resolve) => {
+        App.reviewGate = { qid: q.id, editable: editable, text: text, resolve: resolve };
+      });
+    },
 
-      if (choice === 'retry') {
-        UI.status(L('第二次重试：按测试信息改写程序…', 'Retry #2: rewriting the program from the test feedback…'), 'busy');
+    /** 用户在卡片上点了「确认提交 / 先不提交」 */
+    resolveReview(choice, text) {
+      const gate = App.reviewGate;
+      if (!gate) return false;
+      App.reviewGate = null;
+      const t = typeof text === 'string' ? text : gate.text;
+      try {
+        gate.resolve({ choice: choice, text: t });
+      } catch (e) {
+        /* ignore */
+      }
+      return true;
+    },
+
+    /** 把用户在卡片上改过的文字写回页面 */
+    async applyReviewText(q, text) {
+      const t = String(text == null ? '' : text).trim();
+      if (!t) return { ok: false, msg: L('答案被清空了，没有东西可交', 'The answer is empty — nothing to submit') };
+      const parts = t.split(/\n{2,}/).map((s) => s.trim()).filter(Boolean);
+      q.answer = Object.assign({}, q.answer || {}, { answers: parts.length ? parts : [t] });
+      return await Appliers.applyText(q, q.answer);
+    },
+
+    /**
+     * 代码题的验证循环：跑一次 → 没过就把失败详情摊给用户 → 他说改就改，再跑一次。
+     *
+     * 和 v1.14 的区别：重写不再只给一次。每次都会把「第 N 次尝试」和上一次的失败信息
+     * 一起喂给模型，上限由设置里的「代码题最多重写几次」控制（默认 3 次）。
+     *
+     * @returns {Promise<{stop:boolean, skipSubmit:boolean, state:string, needConfirm?:boolean}>}
+     */
+    async verifyLoop(q, scan, idx) {
+      let attempt = 1;
+      q.testResult = { state: 'running', attempt: attempt, source: '', waiting: false };
+      UI.refreshCard(q);
+
+      for (;;) {
+        const v = await this.verifyCode(q);
+        const source = v.source || 'tests';
+        q._verifySource = source;
+
+        if (v.state === 'passed') {
+          q.testResult = {
+            state: 'passed',
+            source: source,
+            summary: v.summary || {},
+            expected: v.expected || '',
+            actual: v.actual || '',
+            failures: [],
+            attempt: attempt,
+            waiting: false,
+          };
+          UI.refreshCard(q);
+          UI.status(source === 'run' ? L('运行输出与期望一致', 'Run output matches the lesson') : L('Test 通过', 'Tests passed'));
+          return { stop: false, skipSubmit: false, state: 'passed' };
+        }
+
+        if (v.state === 'none' || v.state === 'error' || v.state === 'off') {
+          // 没有能用的验证手段 / 验证没跑起来：不静默提交，交给用户确认
+          q.testResult = {
+            state: v.state === 'none' ? 'none' : 'error',
+            source: source,
+            summary: v.summary || {},
+            expected: v.expected || '',
+            actual: v.actual || '',
+            failures: [],
+            attempt: attempt,
+            waiting: false,
+            msg: v.msg || '',
+          };
+          UI.refreshCard(q);
+          return { stop: false, skipSubmit: false, state: q.testResult.state, needConfirm: true };
+        }
+
+        // 没过：摊开详情，等用户拍板
+        const choice = await this.askTestDecision(q, v, attempt);
+        if (choice === 'stop') {
+          q.testResult = Object.assign({}, q.testResult, { waiting: false });
+          UI.refreshCard(q);
+          return { stop: true, skipSubmit: true, state: 'failed' };
+        }
+        if (choice === 'skip') {
+          q.testResult = Object.assign({}, q.testResult, { waiting: false });
+          UI.refreshCard(q);
+          return { stop: false, skipSubmit: true, state: 'failed' };
+        }
+        if (choice === 'submit') {
+          q.testResult = Object.assign({}, q.testResult, { waiting: false });
+          UI.refreshCard(q);
+          return { stop: false, skipSubmit: false, state: 'failed' };
+        }
+
+        // retry：按失败信息重写 → 写回编辑器 → 再验一次
+        const next = attempt + 1;
+        UI.status(L('第 ' + (next - 1) + ' 次重写：按失败信息改程序…', 'Retry #' + (next - 1) + ': rewriting from the failure info…'), 'busy');
         try {
-          const ans = await Solvers.retryWithTests(q, scan, idx, v.failures);
+          const ans = await Solvers.retryWithTests(q, scan, idx, v.failures, next);
           q.answer = ans;
           q.status = 'done';
           q.error = '';
           UI.refreshCard(q);
           const r2 = await Appliers.apply(q);
-          if (r2.ok) {
-            await Appliers.waitCodeSettled(q);
-            const v2 = await this.verifyCode(q);
-            if (v2.state === 'failed') {
-              // 第二次还是没过：不再自动重试，让用户决定交不交
-              const choice2 = await this.askTestDecision(q, v2, { final: true });
-              if (choice2 === 'skip' || choice2 === 'stop') {
-                q.testResult = Object.assign({}, q.testResult, { waiting: false });
-                UI.refreshCard(q);
-                return { ok: true, msg: r.msg, verify: v2, skipSubmit: true };
-              }
-            } else {
-              q.testResult = { state: 'passed', summary: v2.summary || {}, failures: [], attempt: 2, waiting: false };
-            }
+          if (!r2.ok) {
+            q.testResult = Object.assign({}, q.testResult, { waiting: false });
+            UI.refreshCard(q);
+            UI.status(L('改写结果写不进编辑器：', 'Could not write the rewrite into the editor: ') + r2.msg, 'err');
+            return { stop: false, skipSubmit: true, state: 'failed', msg: r2.msg };
           }
+          await Appliers.waitCodeSettled(q);
+          attempt = next;
+          q.testResult = { state: 'running', attempt: attempt, source: source, waiting: false };
+          UI.refreshCard(q);
         } catch (e) {
           q.status = 'error';
           q.error = (e && e.message) || String(e);
+          q.testResult = Object.assign({}, q.testResult, { waiting: false });
           UI.refreshCard(q);
           UI.status(L('重写失败：', 'Rewrite failed: ') + q.error, 'err');
+          return { stop: false, skipSubmit: true, state: 'error' };
+        }
+      }
+    },
+
+    /**
+     * 填入 → （代码题）验证 + 多轮重写 → （文字题 / 用户要求）提交前确认。
+     *
+     * 调用方拿到结果后自己去提交；`skipSubmit` 为真表示「这一题先别交」。
+     *
+     * @returns {{ok:boolean, msg?:string, skipSubmit?:boolean, verify?:object, pageChanged?:boolean}}
+     */
+    async applyWithVerify(q, scan, idx) {
+      const r = await Appliers.apply(q);
+      if (!r.ok) return { ok: false, msg: r.msg };
+
+      // 页面在填的过程中被换掉：立刻停，别把答案交到别的页面上
+      if (!Nav.samePage(q)) {
+        UI.status(Nav.changedMsg(), 'err');
+        return { ok: true, msg: r.msg, skipSubmit: true, pageChanged: true };
+      }
+
+      let verifyOut = null;
+      if (q.type === 'code' && Store.get('testVerify')) {
+        // Test 跑的是服务器上的代码，先等页面把代码同步过去
+        await Appliers.waitCodeSettled(q);
+        verifyOut = await this.verifyLoop(q, scan, idx);
+        if (verifyOut.stop) return { ok: true, msg: r.msg, skipSubmit: true, verify: verifyOut };
+        if (verifyOut.skipSubmit) return { ok: true, msg: r.msg, skipSubmit: true, verify: verifyOut };
+      }
+
+      const texty = q.type === 'short' || q.type === 'free';
+      const needReview =
+        Store.get('confirmSubmit') || // 用户要求「提交任何内容前都确认」
+        (Store.get('reviewText') && texty) || // 文字题默认先给用户看一遍
+        !!(verifyOut && verifyOut.needConfirm); // 有验证但认不出结果：不能静默提交
+
+      if (needReview) {
+        const res = await this.askReview(q, { editable: texty });
+        // 不管用户怎么选，先把（可能改过的）文字落到页面，方便他自己手交
+        if (texty) {
+          const w = await this.applyReviewText(q, res.text);
+          q.review = { waiting: false, editable: true, text: String(res.text || '') };
+          if (!w.ok && res.choice === 'submit') {
+            UI.refreshCard(q);
+            return { ok: false, msg: w.msg };
+          }
+        } else {
+          q.review = { waiting: false, editable: false, text: res.text };
+        }
+        UI.refreshCard(q);
+        if (res.choice === 'stop' || res.choice === 'skip') {
+          return { ok: true, msg: r.msg, skipSubmit: true };
         }
       }
 
-      q.testResult = Object.assign({}, q.testResult || {}, { waiting: false });
       UI.refreshCard(q);
-      return { ok: true, msg: r.msg, verify: v };
+      return { ok: true, msg: r.msg, verify: verifyOut };
     },
 
     async fillOne(q) {
@@ -5862,6 +6632,7 @@ details.adv .adv-body { padding-top: 6px; }
         UI.toast(L('先点「生成」', 'Generate first'));
         return;
       }
+      if (!q._pageMark) Nav.tag(q);
       const scan = App.scan || { context: PageModel.contextText(), title: PageModel.title(), kind: PageModel.kind };
       const idx = App.scan ? App.scan.questions.indexOf(q) : 0;
       const r = await this.applyWithVerify(q, scan, idx);
@@ -5884,7 +6655,13 @@ details.adv .adv-body { padding-top: 6px; }
       let ok = 0;
       let skip = 0;
       let done = 0;
+      let pageChanged = false;
+      const page = Nav.begin();
       for (const q of scan.questions) {
+        if (Nav.changed(page)) {
+          pageChanged = true;
+          break;
+        }
         if (!q.answer) {
           skip++;
           continue;
@@ -5897,6 +6674,11 @@ details.adv .adv-body { padding-top: 6px; }
         const r = await Appliers.apply(q);
         if (r.ok) ok++;
         await sleep(220);
+      }
+      if (pageChanged) {
+        UI.status(Nav.changedMsg(), 'err');
+        UI.toast(Nav.changedMsg(), 6000);
+        return;
       }
       const tail = skip ? L(` · ${skip} 题没有答案`, ` · ${skip} without answers`) : '';
       const tailDone = done ? L(` · ${done} 题已经提交过（跳过）`, ` · ${done} already submitted (skipped)`) : '';
@@ -5916,7 +6698,8 @@ details.adv .adv-body { padding-top: 6px; }
 
       App.flow = true;
       const mark = App.stopMark; // 用户中途按「停止」时用它判断
-      const stat = { total: 0, filled: 0, submitted: 0, wrong: 0, skipped: 0, failed: [], blocked: false };
+      const page = Nav.begin(); // 用户中途换了页面就停：交到别人页面上改不回来
+      const stat = { total: 0, filled: 0, submitted: 0, wrong: 0, skipped: 0, failed: [], blocked: false, pageChanged: false };
       try {
         // 1) 检测
         const scan = await this.scan(false);
@@ -5959,6 +6742,15 @@ details.adv .adv-body { padding-top: 6px; }
         UI.setStopVisible(true);
         for (let i = 0; i < qs.length; i++) {
           if (!App.busy || App.stopMark !== mark) break;
+
+          // 用户切了页面：手里的题目节点全是上一页的，交出去就收不回来了
+          if (Nav.changed(page)) {
+            stat.pageChanged = true;
+            UI.status(Nav.changedMsg(), 'err');
+            UI.toast(Nav.changedMsg(), 6000);
+            break;
+          }
+
           const q = qs[i];
           UI.status(L(`第 ${i + 1}/${qs.length} 题：填入并提交…`, `Question ${i + 1}/${qs.length}: filling and submitting…`), 'busy');
 
@@ -6000,6 +6792,15 @@ details.adv .adv-body { padding-top: 6px; }
           }
 
           const s = await Appliers.submit(q);
+          if (s.pageChanged) {
+            // 提交前发现页面已经不是原来那一页了：就地停下，别继续错下去
+            stat.pageChanged = true;
+            q.submitStatus = 'skipped';
+            q.submitError = s.msg;
+            UI.refreshCard(q);
+            UI.status(s.msg, 'err');
+            break;
+          }
           if (s.skipped) {
             // 中途才发现这题交过了：不碰按钮，如实标出来
             q.submitStatus = 'skipped';
@@ -6030,6 +6831,16 @@ details.adv .adv-body { padding-top: 6px; }
         this.setBusy(false);
         UI.setStopVisible(false);
         UI.updateUsage();
+      }
+
+      // 中途换了页面：先说这一条，别让用户以为流程正常跑完了
+      if (stat.pageChanged) {
+        const msg =
+          Nav.changedMsg() +
+          (stat.submitted ? L(`已经交出去 ${stat.submitted} 题。`, ` ${stat.submitted} answer(s) went in before that.`) : '');
+        UI.status(msg, 'err');
+        UI.toast(msg, 6000);
+        return stat;
       }
 
       // 汇总：答案提交后改不了了，有问题必须说清楚
@@ -6406,7 +7217,7 @@ details.adv .adv-body { padding-top: 6px; }
 
       // 调试入口
       try {
-        W.__JMAI__ = { App, UI, Actions, PageModel, Solvers, HumanTyping, Appliers, ParsonsHelper, Testers, LLM, NetTap, Store, Theme, MD, copyText, PRESETS, modelSuggestions, IS_MAC, curLang, outputLanguage, outputLanguageName, VERSION };
+        W.__JMAI__ = { App, UI, Actions, PageModel, Solvers, HumanTyping, Appliers, ParsonsHelper, Testers, Runner, Nav, failKindLabel, stripMd, LLM, NetTap, Store, Theme, MD, copyText, PRESETS, modelSuggestions, IS_MAC, curLang, outputLanguage, outputLanguageName, VERSION };
       } catch (e) {
         /* ignore */
       }

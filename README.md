@@ -9,7 +9,7 @@
 A Tampermonkey script for [play.juicemind.com](https://play.juicemind.com): it finds the questions on the page, calls a large language model API to generate answers, then fills them back in and submits everything automatically.
 
 [![CI](https://github.com/tev6/JuiceMind-Auto/actions/workflows/ci.yml/badge.svg)](https://github.com/tev6/JuiceMind-Auto/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-1.14.3-blue)](https://github.com/tev6/JuiceMind-Auto/commits/main)
+[![Version](https://img.shields.io/badge/version-1.15.0-blue)](https://github.com/tev6/JuiceMind-Auto/commits/main)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 ![The panel: questions scanned and answers generated](docs/img/panel-en.png)
@@ -21,7 +21,7 @@ A Tampermonkey script for [play.juicemind.com](https://play.juicemind.com): it f
 - [Updating](#updating)
 - [Configure](#configure)
 - [Usage](#usage)
-- [Test verification for code questions](#test-verification-for-code-questions)
+- [Verification before submitting](#verification-before-submitting)
 - [FAQ](#faq)
 - [Development](#development)
 - [Contributing](#contributing)
@@ -33,7 +33,7 @@ A Tampermonkey script for [play.juicemind.com](https://play.juicemind.com): it f
 | Feature | What it does |
 | --- | --- |
 | **Complete the whole page** | detect → generate → fill in → submit, the same flow for every question |
-| **Test verification for code** | before submitting a coding exercise, the site IDE's orange **Tests** button is clicked for you — if a case fails, the expected/actual output is shown and *you* decide whether the AI rewrites it |
+| **Verify before it goes in** | code questions are checked against the site's own **Tests** (or, when there is no Tests button, by running the program and comparing its output with the lesson) — a failure stops the flow and waits for you; text answers stop for review and can be edited. Nothing is submitted behind your back |
 | **Batch answers** | one request answers the whole page — 70% less input token on a 5-question page |
 | **Token savings** | context trimmed per question, parsing off by default, max tokens follow the question type |
 | **Human-like typing** | code questions are typed into the editor character by character, with a random pace and pauses — not one big replacement |
@@ -112,30 +112,60 @@ Every question's outcome is reported back, so you always know whether the site a
 
 Shortcuts: `Alt + J` (`⌥ J` on Mac) collapse / expand the panel · `Alt + Enter` generate all · `Alt + Shift + S` scan the page.
 
-## Test verification for code questions
+## Verification before submitting
 
-A coding exercise is the one kind of answer you cannot fix after submitting — so before the script submits one, it
-clicks the orange **Tests** button in the site IDE and reads the result:
+An answer cannot be changed once it is in, so the script verifies what it can and stops for the rest.
+
+### Code questions
+
+After writing the code it checks the program on the site itself, using whichever route the page offers:
+
+| Route | When | What it does |
+| --- | --- | --- |
+| **Tests** | the page has the orange **Tests** button | runs the site's unit tests and reads every case that did not pass |
+| **Run code** | no Tests button on this question | clicks the IDE's blue **Run code**, reads the console output and compares it with the expected output written in the lesson, line by line |
+
+![A coding question whose run failed, with the failure kinds and the choices](docs/img/test-verify.png)
 
 - **Everything passes** → it submits as usual.
-- **A case fails** → the failing cases are shown on the card: the case name, the description, the **expected
-  output**, the **actual output** and the teacher's note. The details are collapsed by default — click
-  *Show error details* to read them.
-
-![A coding question whose Test run failed, with the error details and the three choices](docs/img/test-verify.png)
+- **Something does not pass** → every case is shown on the card with its **type** — *wrong output* / *timeout* /
+  *runtime error* — plus the case name, description, **expected output**, **actual output** and the teacher's note.
+  The details are collapsed by default; click *Show error details* to read them.
+- **Nothing to compare against** (no test cases, and the lesson states no expected output) → the script does not
+  guess. It stops and asks you.
 
 Nothing is retried behind your back. The card offers three choices:
 
 | Choice | What happens |
 | --- | --- |
-| **Let AI rewrite (attempt #2)** | the expected/actual difference is handed to the model, which rewrites the program — the prompt says plainly that this is the *second retry*, so it amends the previous version instead of starting over. The tests then run once more |
+| **Let AI rewrite (retry #N)** | the failure is handed to the model together with "this is attempt #N (retry #N)", so it amends the previous version instead of starting over. The program is then verified again — up to the limit in Settings (1–6, default 3 rewrites) |
 | **Submit anyway** | submits the current code as it is |
 | **Don't submit** | leaves the question unanswered, and the script moves on |
 
-If the rewrite still fails the tests, you are asked again — there is no third automatic attempt.
+When the rewrites run out the card keeps only "Submit anyway" and "Don't submit" — you can still fix the code by hand.
 
-Turn it off in **Settings → "Verify code with the site's Tests"** if you would rather save the few seconds the
-test run takes.
+Turn the whole thing off in **Settings → "Verify code with the site's Tests"** if you would rather save the few
+seconds a check takes.
+
+### Text answers
+
+Short-answer and free-response questions are subjective and cannot be undone, so they stop for you by default: the
+card shows the answer in an **editable** box. Fix the wording, click **Submit**, and the edited text is written back
+to the page first. Markdown markers (`**bold**`, italic, list dashes, inline-code backticks) are stripped from text
+answers before they reach the page — the site's answer box is plain text, so they would otherwise show up as
+asterisks.
+
+![A short-answer question waiting for review, with an editable answer box](docs/img/text-review.png)
+
+To be stopped before *anything* is submitted — multiple choice and fill-in-the-blank included — turn on
+**Settings → "Confirm before submitting anything"**.
+
+### One more guard
+
+The site is a single-page app: switching to another item only changes the URL, it does not reload. If you do that
+mid-flow, everything stops with an explanation instead of carrying on against the old page. Right before submitting,
+the script also confirms the question is still on the page; when React re-renders and replaces the node it finds the
+question again by its prompt, and if it cannot, nothing is submitted.
 
 ## FAQ
 
@@ -193,6 +223,7 @@ Pull requests and issues are welcome — to add support for other courses, repor
 
 The full history lives in [CHANGELOG.en.md](CHANGELOG.en.md).
 
+- **1.15.0** — **nothing is submitted until it has been checked, and text answers are yours to edit**: code questions are verified against the site's **Tests**, or — when a question has no Tests button — by clicking **Run code** and comparing the console output with the expected output in the lesson, line by line. Every failing case is tagged *wrong output* / *timeout* / *runtime error*, and a failure stops the flow instead of retrying on its own: **you** pick "let AI rewrite (retry #N)", "submit anyway" or "don't submit". Rewrites are no longer one-shot — up to 1–6 (default 3), each carrying "this is attempt #N" plus the previous failure. Short-answer and free-response questions stop for review in an editable box that writes your edits back to the page, and Markdown markers are stripped from those answers. New settings: "Show text answers before turning them in" (on), "Confirm before submitting anything" (off), "Max code rewrites" (3). A page switch mid-flow now stops everything instead of submitting on the wrong question
 - **1.14.3** — **code questions are verified with the site's own Tests before they are submitted**: the orange **Tests** button in the IDE is clicked for you, and if a case fails the expected/actual output is laid out on the card — where **you** pick "let AI rewrite (attempt #2)", "submit anyway" or "don't submit". Nothing is retried behind your back, and the rewrite prompt says plainly that this is the second try. New setting "Verify code with the site's Tests" turns the whole step off when you want to save time
 - **1.14.2** — **fixes code questions losing the whole program**: for an exercise like `for i in _____(7):`, the model answered the blank only and the editor was overwritten with just `range`. The system prompt now insists on the complete program, and as a safety net a fragment like that is spliced back into the original code. New setting "Wait after writing code (seconds)" (3–10 s) pauses before submitting, so the site does not pop up a warning while the program is still syncing
 - **1.14.1** — **fixes "Complete this page" stopping after the first question**: the questions after it had **not** been submitted at all, but were reported as *already submitted — skipped*. The check for "has this been submitted?" looked too wide (it picked up other questions' status words) and read "the button is disabled" as "already submitted" (the site disables it whenever the answer is empty). Now it works its way through every question on the page

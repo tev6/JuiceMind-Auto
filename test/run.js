@@ -858,13 +858,16 @@ const doc = window.document;
   ok('失败用例带备注', /first loop/.test(f0.notes || ''), f0.notes);
   ok('验证完把面板关掉了', !window.document.querySelector('.la0T6q_root'));
 
-  // 30.4 第二次重试的提示词
-  const failBlock = J.Solvers.testFailBlock([
-    { name: 'test_x', description: 'd', expected: 'E', actual: 'A', notes: 'N' },
-  ]);
+  // 30.4 重写的提示词：写明是第几次尝试 + 失败类型
+  const failBlock = J.Solvers.testFailBlock(
+    [{ name: 'test_x', description: 'd', kind: 'timeout', expected: 'E', actual: 'A', notes: 'N' }],
+    2
+  );
   ok('失败信息里写了期望输出', /期望输出/.test(failBlock) && /E/.test(failBlock), failBlock);
   ok('失败信息里写了实际输出', /实际输出/.test(failBlock) && /A/.test(failBlock));
   ok('失败信息里写了备注', /备注/.test(failBlock) && /N/.test(failBlock));
+  ok('失败信息里写了失败类型', /失败类型/.test(failBlock) && /超时/.test(failBlock), failBlock);
+  ok('失败信息里写了第几次尝试', /第 2 次尝试/.test(failBlock), failBlock.slice(0, 80));
 
   J.Store.set({ apiKey: 'sk-test', model: 'm', baseUrl: 'https://api.openai.com/v1', stream: false, jsonMode: true });
   let retryBody = null;
@@ -879,13 +882,20 @@ const doc = window.document;
     byType.code,
     scan,
     0,
-    [{ name: 'test_x', expected: 'E', actual: 'A', notes: 'N' }]
+    [{ name: 'test_x', kind: 'failed', expected: 'E', actual: 'A', notes: 'N' }],
+    2
   );
   const retrySys = (retryBody.messages || [])[0] ? retryBody.messages[0].content : '';
   const retryUser = (retryBody.messages || [])[1] ? retryBody.messages[1].content : '';
-  ok('重试的 system 提示写明是第二次重试', /第二次重试/.test(retrySys) && /retry #2/.test(retrySys), retrySys.slice(-200));
-  ok('重试的 user 提示写明是第二次重试', /第二次重试/.test(retryUser), retryUser.slice(-200));
+  ok('重试的 system 提示写明是第 2 次尝试', /第 2 次尝试/.test(retrySys) && /retry #2/.test(retrySys), retrySys.slice(-200));
+  ok('重试的 user 提示写明是第 2 次尝试', /第 2 次尝试/.test(retryUser), retryUser.slice(-200));
   ok('重试提示里带了测试失败信息', /test_x/.test(retryUser) && /期望输出/.test(retryUser), retryUser.slice(-300));
+
+  // 第 4 次重写：提示词里的序号跟着变，不会永远写「第二次」
+  retryBody = null;
+  await J.Solvers.retryWithTests(byType.code, scan, 0, [], 4);
+  const retrySys4 = (retryBody.messages || [])[0] ? retryBody.messages[0].content : '';
+  ok('第 4 次尝试的提示词跟着变', /retry #4/.test(retrySys4), retrySys4.slice(-160));
 
   // 30.5 卡片上的错误详情与确认按钮
   const scan30 = await J.Actions.scan(false);
@@ -947,6 +957,231 @@ const doc = window.document;
   const flowRes = await flowPromise;
   ok('用户选「先不提交」就不提交', flowRes && flowRes.skipSubmit === true, flowRes);
   ok('全程没有自动重试', llmCalls === 0, llmCalls);
+
+  console.log('\n【31】文字题答案里不留 Markdown 记号');
+  const normMd = (txt, type) => J.Solvers.normalize({ answers: [txt], type: type }, { type: type }).answers[0];
+  const bold = normMd('**重点**：循环会重复执行。', 'short');
+  ok('去掉 ** 加粗', !/\*\*/.test(bold), bold);
+  ok('加粗里的字还在', /重点/.test(bold) && /循环会重复执行/.test(bold), bold);
+  const under = normMd('__注意__ 边界条件', 'free');
+  ok('去掉 __ 加粗', !/__/.test(under), under);
+  ok('__ 里的字还在', /注意/.test(under), under);
+  const bullet = normMd('- 第一条\n- 第二条\n\n1. 第三步', 'short');
+  ok('去掉列表符号', !/^[-*+] /m.test(bullet) && !/^\d+\. /m.test(bullet), bullet);
+  ok('段落分隔还留着', /\n/.test(bullet), bullet);
+  const inline = normMd('用 `range()` 生成序列', 'short');
+  ok('去掉行内代码的反引号', !/`/.test(inline) && /range\(\)/.test(inline), inline);
+  const italic = normMd('这不是 *斜体*，是算式 2 * 3', 'short');
+  ok('斜体记号去掉', !/不是 \*斜体\*/.test(italic), italic);
+  ok('乘号算式不被误伤', /2 \* 3/.test(italic), italic);
+  const codeKeep = normMd('# **这不是 Markdown**', 'code');
+  ok('代码题不动内容', /\*\*/.test(codeKeep), codeKeep);
+  const blankKeep = normMd('**x**', 'blank');
+  ok('填空题保留原拼写', /\*\*/.test(blankKeep), blankKeep);
+  ok('stripMd 直接调用也去得掉', !/\*\*/.test(J.stripMd('**a** b')), J.stripMd('**a** b'));
+
+  console.log('\n【32】没有 Tests 按钮时：运行程序比对输出');
+  const fakeTestsBox = fake.box;
+  fakeTestsBox.remove();
+  const runner = installFakeRunner(window);
+  ok('没有 Tests 按钮了', J.Testers.available() === false);
+  ok('看得到 Run code 按钮', J.Runner.available() === true);
+  ok('读得到课程里的期望输出', /10\n9\n8/.test(J.Runner.expected()), J.Runner.expected());
+  const cleanOut = J.Runner.payload('Initializing project...\nPlease be patient\n10\n9\n8\n');
+  ok('比对时滤掉加载态的噪音行', cleanOut === '10\n9\n8', cleanOut);
+  ok('逐行比对：完全一致算一样', J.Runner.same('10\n9\n8', '10\r\n9\n8\n') === true);
+  ok('逐行比对：多一行就不算一样', J.Runner.same('10\n9\n8\n7', '10\n9\n8') === false);
+  runner.state.out = '10\n9\n8';
+  const runPass = await J.Runner.verify();
+  ok('输出一致时 passed', runPass.state === 'passed', runPass);
+  runner.state.out = '11\n10\n9';
+  const runFail = await J.Runner.verify();
+  ok('输出不一致时 failed', runFail.state === 'failed', runFail.state);
+  ok('失败信息带期望输出', /10\n9\n8/.test(runFail.expected || ''), runFail.expected);
+  ok('失败信息带实际输出', /11/.test(runFail.actual || ''), runFail.actual);
+  ok('不一致的类型是「答案不对」', (runFail.failures[0] || {}).kind === 'failed', runFail.failures);
+  runner.state.out = "Traceback (most recent call last):\n  File \"a.py\"\nNameError: name 'x' is not defined";
+  const runErr = await J.Runner.verify();
+  ok('抛异常时认成运行出错', runErr.state === 'failed' && (runErr.failures[0] || {}).kind === 'error', runErr);
+  runner.state.out = '';
+  const runEmpty = await J.Runner.verify(2500);
+  ok('完全没有输出时不算通过', runEmpty.state === 'failed', runEmpty.state);
+  runner.state.out = '10\n9\n8';
+  const vcNoTests = await J.Actions.verifyCode({ type: 'code' });
+  ok('没有 Tests 时自动改用 Run 验证', vcNoTests.source === 'run' && vcNoTests.state === 'passed', vcNoTests);
+  runner.state.out = '10\n9\n8\n7';
+  const vcRunFail = await J.Actions.verifyCode({ type: 'code' });
+  ok('Run 验证失败会落到「等用户确认」', vcRunFail.state === 'failed', vcRunFail.state);
+  runner.box.remove();
+  doc.body.appendChild(fakeTestsBox);
+
+  console.log('\n【33】测试里的超时和其它失败类型');
+  fake.cfg.failed = 0;
+  fake.cfg.passed = 1;
+  fake.cfg.timeout = 1;
+  fake.cfg.error = 1;
+  const sum33 = J.Testers.readSummary(fake.buildPanel());
+  ok('读得出超时数', sum33.timeout === 1, sum33);
+  ok('读得出报错数', sum33.error === 1, sum33);
+  ok('总数把超时和报错都算上', sum33.tests === 3, sum33);
+  const v33 = await J.Testers.verify();
+  ok('只有超时/报错也不算通过', v33.state === 'failed', v33.state);
+  const kinds33 = (v33.failures || []).map((f) => f.kind);
+  ok('认出了超时用例', kinds33.includes('timeout'), kinds33);
+  ok('认出了运行出错的用例', kinds33.includes('error'), kinds33);
+  const desc33 = J.Testers.describe(v33.summary);
+  ok('一句话里分得出超时和报错', /超时/.test(desc33) && /出错/.test(desc33), desc33);
+  ok('失败类型有中文说明', /超时/.test(J.failKindLabel('timeout')) && /出错/.test(J.failKindLabel('error')), J.failKindLabel('error'));
+
+  console.log('\n【34】代码题可以重写多次');
+  ok('默认最多重写 3 次', J.Store.get('codeRetryMax') === 3, J.Store.get('codeRetryMax'));
+  J.UI.renderSettings();
+  const rmBox = host.shadowRoot.querySelector('[data-k="codeRetryMax"]');
+  ok('设置页有重写次数输入框', !!rmBox);
+  if (rmBox) {
+    rmBox.value = '9';
+    J.UI.saveSettings();
+    ok('重写次数上限收在 6', J.Store.get('codeRetryMax') === 6, J.Store.get('codeRetryMax'));
+    rmBox.value = '0';
+    J.UI.saveSettings();
+    ok('填 0 时回落到默认 3', J.Store.get('codeRetryMax') === 3, J.Store.get('codeRetryMax'));
+  }
+  const probeGate = async (attempt, max) => {
+    J.Store.set({ codeRetryMax: max });
+    const probe = { id: 'probe' + attempt + '-' + max, type: 'code' };
+    const p = J.Actions.askTestDecision(
+      probe,
+      { state: 'failed', source: 'tests', summary: { tests: 3, passed: 2, failed: 1 }, failures: [] },
+      attempt
+    );
+    const info = { canRetry: !!(probe.testResult && probe.testResult.canRetry), retryLeft: probe.testResult.retryLeft, attempt: probe.testResult.attempt };
+    J.Actions.resolveTestDecision('skip');
+    await p;
+    return info;
+  };
+  ok('第 1 次尝试还能改', (await probeGate(1, 3)).canRetry === true);
+  const pg3 = await probeGate(3, 3);
+  ok('上限 3 时第 3 次尝试还能改', pg3.canRetry === true && pg3.retryLeft === 1, pg3);
+  const pg4 = await probeGate(4, 3);
+  ok('第 4 次尝试就改不动了', pg4.canRetry === false && pg4.retryLeft === 0, pg4);
+  ok('上限 2 时第 3 次改不动', (await probeGate(3, 2)).canRetry === false);
+
+  // 34.4 真的能连着改：每一轮都带着上一次的失败信息重新问模型
+  J.Store.set({ codeRetryMax: 1, codeWaitSec: 3, testVerify: true });
+  fake.cfg.failed = 1;
+  fake.cfg.passed = 2;
+  fake.cfg.timeout = 0;
+  fake.cfg.error = 0;
+  let rewriteCalls = [];
+  window.fetch = async (u, init) => {
+    const body = JSON.parse((init && init.body) || '{}');
+    rewriteCalls.push((body.messages || []).map((m) => m.content).join('\n'));
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ type: 'code', answers: ['print("v' + rewriteCalls.length + '")'] }) } }],
+        usage: { total_tokens: 5 },
+      }),
+      { status: 200 }
+    );
+  };
+  qCard.answer = { type: 'code', answers: ['print("v0")'] };
+  qCard.testResult = null;
+  const loopP = J.Actions.applyWithVerify(qCard, scan, 0);
+  const g1 = await waitFor(() => J.App.testGate, 15000);
+  ok('第一轮没过时等用户确认', !!g1);
+  ok('第 1 次尝试还能重写', qCard.testResult.canRetry === true, qCard.testResult);
+  J.Actions.resolveTestDecision('retry');
+  const g2 = await waitFor(() => J.App.testGate, 20000);
+  ok('重写之后还会再验一次', !!g2);
+  ok('第 2 次尝试的提示词写了 retry #2', /retry #2/.test(rewriteCalls[0] || ''), (rewriteCalls[0] || '').slice(-180));
+  ok('上限 1 时第 2 次尝试改不动了', qCard.testResult.canRetry === false, qCard.testResult);
+  J.Actions.resolveTestDecision('submit');
+  const loopR = await loopP;
+  ok('选了提交就不再卡住', !!loopR && !loopR.skipSubmit, loopR);
+  ok('只重写了一次（上限 1）', rewriteCalls.length === 1, rewriteCalls.length);
+
+  // 34.5 卡片上的次数与失败类型
+  qCard.testResult = {
+    state: 'failed',
+    source: 'tests',
+    attempt: 2,
+    retryLeft: 1,
+    waiting: true,
+    canRetry: true,
+    summary: { tests: 3, passed: 2, timeout: 1 },
+    failures: [{ name: 'test_slow', kind: 'timeout', expected: 'E', actual: 'A' }],
+  };
+  J.UI.refreshCard(qCard);
+  const card34 = host.shadowRoot.querySelector('[data-qid="' + qCard.id + '"]');
+  ok('卡片上写着第 2 次尝试', /第 2 次尝试/.test((card34.querySelector('.test-head') || {}).textContent || ''), (card34.querySelector('.test-head') || {}).textContent);
+  const retryBtn34 = card34.querySelector('.test-actions button');
+  ok('重写按钮写着第 2 次重写', /第 2 次重写/.test(retryBtn34.textContent), retryBtn34.textContent);
+  ok('卡片上单独标出了超时', !!card34.querySelector('.tf-kind.timeout'), (card34.querySelector('.tf-kind') || {}).textContent);
+  ok('提示里写着还能改几次', /还能再改 1 次/.test(card34.textContent), card34.textContent.slice(-120));
+
+  console.log('\n【35】流程跑到一半换页面');
+  const navBefore = J.Nav.begin();
+  ok('同一页时看不出变化', J.Nav.changed(navBefore) === false);
+  J.Nav.tag(qCard);
+  const keepUrl = window.location.href;
+  window.history.pushState({}, '', '/classes/TEAM/item/OTHER999');
+  ok('换页之后能看出来', J.Nav.changed(navBefore) === true, J.Nav.mark());
+  const sub35 = await J.Appliers.submit(qCard);
+  ok('换页后拒绝提交', sub35.ok === false && sub35.pageChanged === true, sub35);
+  const stray = { id: 'stray', type: 'mcq', prompt: '这道题不在这页上', container: doc.createElement('div') };
+  J.Nav.tag(stray);
+  const sub35b = await J.Appliers.submit(stray);
+  ok('题目节点已不在文档里也拒绝提交', sub35b.ok === false && sub35b.pageChanged === true, sub35b);
+  window.history.pushState({}, '', keepUrl);
+
+  console.log('\n【36】文字题：提交前确认，而且能改');
+  ok('默认开启「文字题先给我看一遍」', J.Store.get('reviewText') === true, J.Store.get('reviewText'));
+  J.UI.renderSettings();
+  ok('设置页有文字题确认开关', !!host.shadowRoot.querySelector('[data-k="reviewText"]'));
+  ok('设置页有「提交前都确认」开关', !!host.shadowRoot.querySelector('[data-k="confirmSubmit"]'));
+
+  J.Store.set({ reviewText: true, confirmSubmit: false, apiKey: 'sk-test', model: 'm', baseUrl: 'https://api.openai.com/v1', stream: false, jsonMode: true });
+  const s36 = await J.Actions.scan(false);
+  const q36 = s36.questions.find((q) => q.type === 'short');
+  ok('找到文字题', !!q36);
+  q36.answer = J.Solvers.normalize({ answers: ['**因为** 循环会重复执行'], type: 'short' }, { type: 'short' });
+  const p36 = J.Actions.applyWithVerify(q36, s36, s36.questions.indexOf(q36));
+  const gate36 = await waitFor(() => J.App.reviewGate, 6000);
+  ok('文字题停在等用户确认', !!gate36);
+  const card36 = host.shadowRoot.querySelector('[data-qid="' + q36.id + '"]');
+  ok('卡片上有可编辑的确认框', !!card36 && !!card36.querySelector('.review-box'));
+  const area36 = card36.querySelector('.review-area');
+  ok('确认框可以直接改', area36.readOnly === false, area36.readOnly);
+  ok('框里没有加粗记号', !/\*\*/.test(area36.value), area36.value);
+  area36.value = '循环会重复执行，直到条件不成立';
+  area36.dispatchEvent(new window.Event('input', { bubbles: true }));
+  ok('改过的字记在卡片状态里', q36.review.text === '循环会重复执行，直到条件不成立', q36.review.text);
+  const okBtn36 = Array.from(card36.querySelectorAll('.review-actions button')).find((b) => /确认提交|Submit/i.test(b.textContent));
+  ok('有「确认提交」按钮', !!okBtn36);
+  okBtn36.click();
+  const r36 = await p36;
+  ok('确认之后才继续往下走', !!r36 && !r36.skipSubmit, r36);
+  ok('改过的文字写回了页面', /条件不成立/.test(doc.querySelector('[data-shortAnswer] textarea').value), doc.querySelector('[data-shortAnswer] textarea').value);
+  ok('卡片上的确认框不再是「等你确认」', q36.review && q36.review.waiting === false, q36.review);
+
+  J.Store.set({ reviewText: false, confirmSubmit: false });
+  const p36b = J.Actions.applyWithVerify(q36, s36, s36.questions.indexOf(q36));
+  const fast36 = await Promise.race([p36b.then(() => 'done'), new Promise((r) => setTimeout(() => r('gate'), 2500))]);
+  ok('关掉文字题确认后不再停下来', fast36 === 'done', fast36);
+
+  J.Store.set({ reviewText: true, confirmSubmit: true });
+  const qm36 = s36.questions.find((q) => q.type === 'mcq');
+  qm36.answer = { type: 'mcq', answers: [qm36.options[1].label] };
+  const pm36 = J.Actions.applyWithVerify(qm36, s36, s36.questions.indexOf(qm36));
+  const gm36 = await waitFor(() => J.App.reviewGate, 6000);
+  ok('打开「提交前都确认」后选择题也停下来', !!gm36);
+  const cardM36 = host.shadowRoot.querySelector('[data-qid="' + qm36.id + '"]');
+  const areaM36 = cardM36.querySelector('.review-area');
+  ok('选择题的确认框不给改答案', areaM36.readOnly === true, areaM36.readOnly);
+  J.Actions.resolveReview('skip');
+  const rm36 = await pm36;
+  ok('选择题选「先不提交」就不交', rm36.skipSubmit === true, rm36);
+  J.Store.set({ confirmSubmit: false });
 
   console.log(`\n结果：${pass} 通过 / ${fail} 失败\n`);
   process.exit(fail ? 1 : 0);
@@ -1167,7 +1402,7 @@ async function runAutoFlowCase(opts) {
  */
 function installFakeTests(w) {
   const d = w.document;
-  const cfg = { failed: 1, passed: 2, total: 3 };
+  const cfg = { failed: 1, passed: 2, total: 3, timeout: 0, error: 0 };
   const box = d.createElement('div');
   box.id = 'fake-ide';
   d.body.appendChild(box);
@@ -1177,16 +1412,20 @@ function installFakeTests(w) {
   runBtn.setAttribute('role', 'button');
   box.appendChild(runBtn);
 
+  const total = () => cfg.passed + cfg.failed + (cfg.timeout || 0) + (cfg.error || 0);
+
   const buildPanel = () => {
     const panel = d.createElement('div');
     panel.className = 'la0T6q_root';
+    const badge = (cls, n, word) => '<div class="la0T6q_testCardBadge la0T6q_' + cls + '">' + n + ' ' + word + '</div>';
     panel.innerHTML =
       '<div class="la0T6q_title">Tests</div>' +
       '<div class="la0T6q_testSummary"><div class="la0T6q_testSummaryText">1 Test Total</div>' +
       '<div class="la0T6q_testSummaryBadges">' +
-      '<div class="la0T6q_testSummaryBadge la0T6q_passed">' + cfg.passed + ' Passed</div>' +
-      '<div class="la0T6q_testSummaryBadge la0T6q_failed">' + cfg.failed + ' Failed</div>' +
-      '<div class="la0T6q_testSummaryBadge la0T6q_timeout">0 Timeout</div>' +
+      badge('passed', cfg.passed, 'Passed') +
+      badge('failed', cfg.failed, 'Failed') +
+      badge('timeout', cfg.timeout || 0, 'Timeout') +
+      badge('error', cfg.error || 0, 'Error') +
       '</div></div>' +
       '<div class="la0T6q_testItemContainer"><div class="la0T6q_testCard la0T6q_failedCard">' +
       '<div class="la0T6q_testCardType">Unit Test</div>' +
@@ -1195,10 +1434,12 @@ function installFakeTests(w) {
       '<div class="la0T6q_testCardBadge la0T6q_failed">FAILED</div>' +
       '</div></div></div>' +
       '<div class="la0T6q_testCardDetails"><div class="la0T6q_testCardStats">' +
-      '<div class="la0T6q_testCardTotalTests">' + cfg.total + ' Tests Total</div>' +
+      '<div class="la0T6q_testCardTotalTests">' + total() + ' Tests Total</div>' +
       '<div class="la0T6q_testCardSubStats">' +
-      '<div class="la0T6q_testCardBadge la0T6q_passed">' + cfg.passed + ' Passed</div>' +
-      '<div class="la0T6q_testCardBadge la0T6q_failed">' + cfg.failed + ' Failed</div>' +
+      badge('passed', cfg.passed, 'Passed') +
+      badge('failed', cfg.failed, 'Failed') +
+      (cfg.timeout ? badge('timeout', cfg.timeout, 'Timeout') : '') +
+      (cfg.error ? badge('error', cfg.error, 'Error') : '') +
       '</div></div><button class="la0T6q_testCardButton">View Results</button>' +
       '</div></div></div>';
     return panel;
@@ -1253,6 +1494,30 @@ function installFakeTests(w) {
       });
       res.appendChild(bad);
 
+      // 超时 / 运行出错：站点一样只标 failed，得靠详情里的文字才认得出来
+      const extra = (name, note) => {
+        const it = d.createElement('div');
+        it.className = 'agmXLG_testItem';
+        it.innerHTML =
+          '<div class="agmXLG_testHeader agmXLG_failed">' +
+          '<div class="agmXLG_testName">' + name + '<span class="agmXLG_failedBadge">FAILED</span></div>' +
+          '<div class="agmXLG_expandIcon"><svg data-testid="ChevronRightIcon"></svg></div>' +
+          '</div>';
+        it.querySelector('.agmXLG_expandIcon').addEventListener('click', () => {
+          if (it.querySelector('.agmXLG_testDetails')) return;
+          const det = d.createElement('div');
+          det.className = 'agmXLG_testDetails';
+          det.innerHTML =
+            '<div class="agmXLG_detailRow"><div class="agmXLG_detailLabel">Name:</div><div class="agmXLG_detailValue">' + name + '</div></div>' +
+            '<div class="agmXLG_detailRow"><div class="agmXLG_detailLabel">Description:</div><div class="agmXLG_detailValue">' + note + '</div></div>' +
+            '<div class="agmXLG_detailRow"><div class="agmXLG_detailLabel">Notes:</div><div class="agmXLG_detailValue">' + note + '</div></div>';
+          it.appendChild(det);
+        });
+        res.appendChild(it);
+      };
+      if (cfg.timeout) extra('test_must_finish_quickly', 'Execution timed out after 10s.');
+      if (cfg.error) extra('test_counts_from_ten', "Traceback (most recent call last):\nNameError: name 'ten' is not defined");
+
       // 通过的那两条：不该被当成失败
       ['test_ignition_message', 'test_launch_success_message'].forEach((n) => {
         const good = d.createElement('div');
@@ -1272,5 +1537,56 @@ function installFakeTests(w) {
   });
 
   return { box: box, cfg: cfg, buildPanel: buildPanel };
+}
+
+/**
+ * 在页面里装一套「Run code 控制台」假 DOM。
+ * 结构照抄 2026-12 真页实测：
+ *   [aria-label="Run code"] → [class*="consoleContainer"] → .terminal.xterm → .live-region（整段 stdout）
+ *   课程正文 [data-testid="lesson-body-editor"] 里 “… the console should display:” + <pre>期望输出</pre>
+ */
+function installFakeRunner(w) {
+  const d = w.document;
+  const box = d.createElement('div');
+  box.id = 'fake-run';
+  d.body.appendChild(box);
+
+  const lesson = d.createElement('div');
+  lesson.setAttribute('data-testid', 'lesson-body-editor');
+  lesson.innerHTML =
+    '<p>Fix the loop so the console should display the numbers from 10 down to 1:</p><pre>10\n9\n8</pre>';
+  box.appendChild(lesson);
+
+  const btn = d.createElement('button');
+  btn.setAttribute('aria-label', 'Run code');
+  box.appendChild(btn);
+
+  const state = { out: '10\n9\n8' };
+
+  const consoleBox = d.createElement('div');
+  consoleBox.className = 'FNfgza_consoleContainer';
+  consoleBox.innerHTML = '<div class="terminal xterm"><div class="live-region" aria-live="assertive"></div></div>';
+  box.appendChild(consoleBox);
+  const live = consoleBox.querySelector('.live-region');
+
+  btn.addEventListener('click', () => {
+    live.textContent = 'Initializing project...\nPlease be patient';
+    setTimeout(() => {
+      live.textContent = state.out;
+    }, 0);
+  });
+
+  return { box: box, state: state, live: live, btn: btn, lesson: lesson };
+}
+
+/** 轮询等一个条件成立（用来等「等用户拍板」的那一步） */
+async function waitFor(fn, ms) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < (ms || 8000)) {
+    const v = fn();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  return null;
 }
 

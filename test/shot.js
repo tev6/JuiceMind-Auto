@@ -205,24 +205,35 @@ async function installMock(page) {
   await expandFirst(); // 收回去
   await new Promise((r) => setTimeout(r, 200));
 
-  // Test 二次验证：失败详情可展开 + 让用户拍板
+  // 验证结果：失败详情可展开 + 失败类型 + 还能改几次
   await page.evaluate(() => {
     const J = window.__JMAI__;
-    const q = J.PageModel.questions.find((x) => x.type === 'code');
+    const qs = (J.App.scan && J.App.scan.questions) || [];
+    const q = qs.find((x) => x.type === 'code');
     if (!q) return;
     q.testResult = {
       state: 'failed',
+      source: 'tests',
       waiting: true,
       canRetry: true,
-      attempt: 1,
-      summary: { suites: 1, tests: 3, passed: 2, failed: 1, timeout: 0 },
+      attempt: 2,
+      retryLeft: 1,
+      summary: { suites: 1, tests: 3, passed: 1, failed: 1, timeout: 1, error: 0 },
       failures: [
         {
           name: 'test_complete_countdown_sequence',
+          kind: 'failed',
           description: 'Complete countdown sequence',
           expected: "contains '10\n9\n8\n7\n6\n5\n4\n3\n2\n1\nIgnition!'",
           actual: '11\n10\n9\n8\n7\n6\n5\n4\n3\n2\nIgnition!',
           notes: 'Expected complete countdown sequence from 10 to 1. Check that the first loop counts from 10 down to 1.',
+        },
+        {
+          name: 'test_must_finish_quickly',
+          kind: 'timeout',
+          description: 'Execution timed out after 10s',
+          expected: 'finishes within 10s',
+          actual: 'still running',
         },
       ],
     };
@@ -239,6 +250,39 @@ async function installMock(page) {
   });
   await new Promise((r) => setTimeout(r, 350));
   await page.screenshot({ path: path.join(OUT, '12-test-failed.png') });
+
+  // 文字题：交出去之前先看一遍，而且能改
+  await page.evaluate(() => {
+    const J = window.__JMAI__;
+    const qs = (J.App.scan && J.App.scan.questions) || [];
+    const q = qs.find((x) => x.type === 'short') || qs.find((x) => x.type === 'free');
+    if (!q) return;
+    q.review = {
+      waiting: true,
+      editable: true,
+      text: '循环让同一段代码重复执行：只要条件还成立就再跑一遍，条件不再成立时结束。',
+    };
+    J.UI.refreshCard(q);
+    J.UI.setTab('solve');
+    const host = document.getElementById('jm-ai-host');
+    const pane = host.shadowRoot.querySelector('.pane[data-pane="solve"]');
+    const box = host.shadowRoot.querySelector('.review-box');
+    if (pane && box) {
+      const pr = pane.getBoundingClientRect();
+      const br = box.getBoundingClientRect();
+      pane.scrollTop += br.top - pr.top - 12;
+    }
+  });
+  await new Promise((r) => setTimeout(r, 350));
+  await page.screenshot({ path: path.join(OUT, '13-text-review.png') });
+  await page.evaluate(() => {
+    const J = window.__JMAI__;
+    const qs = (J.App.scan && J.App.scan.questions) || [];
+    const q = qs.find((x) => x.type === 'short') || qs.find((x) => x.type === 'free');
+    if (!q) return;
+    q.review = null;
+    J.UI.refreshCard(q);
+  });
 
   // 模型名被服务端拒绝时的「改用」提示
   await page.evaluate(() => {

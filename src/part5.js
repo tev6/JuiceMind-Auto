@@ -9,7 +9,8 @@
     stopMark: 0, // 每按一次「停止」加一，长流程靠它判断用户是不是中途叫停了
     chat: [],
     mounted: false,
-    testGate: null, // 正在等用户拍板（Test 没通过，要不要让 AI 重写）
+    testGate: null, // 正在等用户拍板（验证没通过：要不要让 AI 再改一版）
+    reviewGate: null, // 正在等用户确认（交出去之前看一眼，文字题还能改）
   };
 
   function rgba(color, alpha) {
@@ -230,6 +231,12 @@
 .test-details > summary { cursor: pointer; color: var(--jm-primary); user-select: none; }
 .test-fail { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--jm-border); }
 .tf-name { font-family: "Roboto Mono", ui-monospace, monospace; font-weight: 600; color: var(--jm-text); word-break: break-all; }
+.tf-kind {
+  display: inline-block; margin-top: 3px; padding: 0 6px; border-radius: 999px;
+  font-size: 10.5px; line-height: 16px; background: var(--jm-border); color: var(--jm-text-2);
+}
+.tf-kind.timeout { background: rgba(225,117,55,.16); color: #b45309; }
+.tf-kind.error { background: rgba(220,38,38,.14); color: var(--jm-error); }
 .tf-desc { color: var(--jm-muted); margin-top: 2px; }
 .tf-row { margin-top: 4px; }
 .tf-label { color: var(--jm-muted); }
@@ -239,6 +246,23 @@
   font-size: 11px; color: var(--jm-text); max-height: 170px; overflow: auto;
 }
 .test-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+/* 交出去之前先看一眼：文字题可以直接改 */
+.review-box {
+  border: 1px solid var(--jm-primary-border); border-radius: 10px; padding: 7px 8px; margin-bottom: 8px;
+  background: var(--jm-chip);
+}
+.review-head { font-size: 11.5px; font-weight: 600; color: var(--jm-primary); margin-bottom: 5px; }
+.review-area {
+  width: 100%; box-sizing: border-box; display: block; min-height: 76px; max-height: 260px; resize: vertical;
+  border: 1px solid var(--jm-border); border-radius: 8px; background: var(--jm-code-bg); color: var(--jm-text);
+  font-family: "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; line-height: 1.55;
+  padding: 6px 7px;
+}
+.review-area:focus { outline: none; border-color: var(--jm-primary); }
+.review-area[readonly] { color: var(--jm-text-2); opacity: .85; }
+.review-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.review-note { font-size: 11px; color: var(--jm-muted); margin-top: 5px; }
+.review-note.warn { color: var(--jm-error); }
 .spacer { flex: 1 1 auto; }
 .msg { font-size: 11px; color: var(--jm-muted); }
 .msg.ok { color: var(--jm-success); }
@@ -1171,12 +1195,18 @@ details.adv .adv-body { padding-top: 6px; }
       } else if (q.submitStatus === 'error') {
         st.className = 'msg err';
         st.textContent = L('提交失败', 'submit failed');
+      } else if (q.review && q.review.waiting) {
+        st.className = 'msg err';
+        st.textContent = L('等你确认后提交', 'waiting for your review');
+      } else if (q.testResult && q.testResult.state === 'running') {
+        st.className = 'msg';
+        st.textContent = L('验证中', 'verifying');
       } else if (q.testResult && q.testResult.state === 'failed' && q.testResult.waiting) {
         st.className = 'msg err';
-        st.textContent = L('Test 没通过·等你确认', 'tests failed — your call');
+        st.textContent = L('验证没通过·等你确认', 'did not pass — your call');
       } else if (q.testResult && q.testResult.state === 'passed') {
         st.className = 'msg ok';
-        st.textContent = L('Test 通过', 'tests passed');
+        st.textContent = q.testResult.source === 'run' ? L('运行通过', 'run ok') : L('Test 通过', 'tests passed');
       } else if (q.status === 'running') st.innerHTML = '<span class="spin"></span>';
       else if (q.status === 'done') {
         st.className = 'msg ok';
@@ -1256,27 +1286,33 @@ details.adv .adv-body { padding-top: 6px; }
         }
       }
 
-      // Test 二次验证的结果：错误详情可以展开，下面是让用户拍板的按钮
-      if (q.testResult) {
+      // 验证结果（站点的 Test，或没有 Test 时的「Run + 比对输出」）
+      if (q.testResult && q.testResult.state !== 'running') {
         const tr = q.testResult;
         const sum = tr.summary || {};
         const fails = tr.failures || [];
+        const viaRun = tr.source === 'run';
+        const tryNo = Math.max(1, Number(tr.attempt) || 1);
         const box = document.createElement('div');
         box.className = 'test-box' + (tr.state === 'passed' ? ' ok' : tr.state === 'failed' ? ' bad' : '');
 
         const head = document.createElement('div');
         head.className = 'test-head';
         if (tr.state === 'passed') {
-          head.textContent = L(`Test 通过（${sum.tests || 0} 个用例）`, `Tests passed (${sum.tests || 0} case(s))`);
+          head.textContent = viaRun
+            ? L(`运行输出和课程里写的一致（第 ${tryNo} 次尝试）`, `Run output matches the lesson (attempt #${tryNo})`)
+            : L(`Test 全部通过（${sum.tests || 0} 个用例，第 ${tryNo} 次尝试）`, `All tests passed (${sum.tests || 0} case(s), attempt #${tryNo})`);
         } else if (tr.state === 'failed') {
-          head.textContent = L(
-            `Test 没通过：${sum.failed || 0} 个用例失败${tr.attempt > 1 ? '（第二次尝试）' : ''}`,
-            `Tests failed: ${sum.failed || 0} case(s)${tr.attempt > 1 ? ' (attempt #2)' : ''}`
-          );
+          const what = Testers.describe(sum) || L(`${fails.length} 个用例没通过`, `${fails.length} case(s) did not pass`);
+          head.textContent = viaRun
+            ? L(`运行验证没通过：${what}（第 ${tryNo} 次尝试）`, `Run check failed: ${what} (attempt #${tryNo})`)
+            : L(`验证没通过：${what}（第 ${tryNo} 次尝试）`, `Verification failed: ${what} (attempt #${tryNo})`);
         } else if (tr.state === 'none') {
-          head.textContent = L('这一题没有可用的 Test 验证', 'No tests available for this one');
+          head.textContent = viaRun
+            ? L('这一题课程里没写期望输出，没法自动比对', 'The lesson has no expected output, so nothing to compare against')
+            : L('这一题没有可用的 Test 验证', 'No tests available for this one');
         } else {
-          head.textContent = L('Test 验证没跑起来', 'Could not run the tests');
+          head.textContent = L('验证没跑起来', 'Could not run the verification');
         }
         box.appendChild(head);
 
@@ -1294,6 +1330,11 @@ details.adv .adv-body { padding-top: 6px; }
             nm.className = 'tf-name';
             nm.textContent = f.name || L('（未命名用例）', '(unnamed case)');
             one.appendChild(nm);
+            // 超时和运行出错要单独标出来：这三种的处理方式不一样
+            const kind = document.createElement('span');
+            kind.className = 'tf-kind ' + (f.kind || 'failed');
+            kind.textContent = failKindLabel(f.kind);
+            one.appendChild(kind);
             if (f.description) {
               const d = document.createElement('div');
               d.className = 'tf-desc';
@@ -1328,7 +1369,8 @@ details.adv .adv-body { padding-top: 6px; }
           if (tr.canRetry) {
             const bRetry = document.createElement('button');
             bRetry.className = 'btn primary';
-            bRetry.textContent = L('让 AI 重写（第二次尝试）', 'Let AI rewrite (attempt #2)');
+            const nth = Math.max(1, (Number(tr.attempt) || 1)); // 下一次是第几次重写
+            bRetry.textContent = L(`让 AI 再改一版（第 ${nth} 次重写）`, `Let AI rewrite (retry #${nth})`);
             bRetry.addEventListener('click', () => Actions.resolveTestDecision('retry'));
             row.appendChild(bRetry);
           }
@@ -1345,9 +1387,67 @@ details.adv .adv-body { padding-top: 6px; }
           box.appendChild(row);
           const hint = document.createElement('div');
           hint.className = 'hint';
-          hint.textContent = L('答错就改不了了，所以这一步等你拍板。', 'Once submitted you cannot change it — so this step waits for you.');
+          hint.textContent = tr.canRetry
+            ? L(
+                `答错就改不了了，所以这一步等你拍板。还能再改 ${tr.retryLeft || 0} 次。`,
+                `Once submitted you cannot change it, so this step waits for you. ${tr.retryLeft || 0} rewrite(s) left.`
+              )
+            : L(
+                '答错就改不了了，所以这一步等你拍板。重写次数已经用完，可以自己改程序再点「直接提交」。',
+                'Once submitted you cannot change it, so this step waits for you. Rewrites are used up — edit the code yourself, then submit.'
+              );
           box.appendChild(hint);
         }
+        card.appendChild(box);
+      }
+
+      // 交出去之前先看一眼：文字题可以直接改，改完点「确认提交」
+      // 确认过之后就不再占地方了 —— 上面的答案块显示的就是最终交出去的那份
+      if (q.review && q.review.waiting) {
+        const rv = q.review;
+        const box = document.createElement('div');
+        box.className = 'review-box';
+
+        const head = document.createElement('div');
+        head.className = 'review-head';
+        head.textContent = rv.editable
+          ? L('交出去之前先看一遍：可以直接在这里改', 'Check it before it goes in — edit it right here')
+          : L('按设置，提交前先等你确认', 'You asked to confirm before submitting');
+        box.appendChild(head);
+
+        const area = document.createElement('textarea');
+        area.className = 'review-area';
+        const body = String(rv.text || '');
+        area.rows = Math.min(14, Math.max(3, body.split('\n').length + 1));
+        area.value = body;
+        area.readOnly = !rv.editable;
+        area.spellcheck = false;
+        area.addEventListener('input', () => {
+          rv.text = area.value;
+        });
+        box.appendChild(area);
+
+        const row = document.createElement('div');
+        row.className = 'review-actions';
+        const bOk = document.createElement('button');
+        bOk.className = 'btn primary';
+        bOk.textContent = L('确认提交', 'Submit');
+        bOk.addEventListener('click', () => Actions.resolveReview('submit', area.value));
+        row.appendChild(bOk);
+        const bSkip = document.createElement('button');
+        bSkip.className = 'btn ghost';
+        bSkip.textContent = L('先不提交', "Don't submit");
+        bSkip.addEventListener('click', () => Actions.resolveReview('skip', area.value));
+        row.appendChild(bSkip);
+        box.appendChild(row);
+
+        const note = document.createElement('div');
+        note.className = 'review-note';
+        note.textContent = rv.editable
+          ? L('交出去就改不了了。改了字也没关系，点「确认提交」时会先把新内容写回页面。', 'Once it goes in you cannot change it. Edits here are written back to the page when you confirm.')
+          : L('交出去就改不了了，所以这一步等你点一下。', 'Once it goes in you cannot change it, so this step waits for your click.');
+        box.appendChild(note);
+
         card.appendChild(box);
       }
 
@@ -1628,7 +1728,16 @@ details.adv .adv-body { padding-top: 6px; }
           <div class="hint" style="margin:4px 0 0">${L('代码写进编辑器后，等这么久再点提交（3~10 秒）。用于防止程序还没同步就提交，导致站点弹提示框。', 'After the code is written into the editor, wait this long before submitting (3–10 s). It keeps the site from popping up a warning because the program had not synced yet.')}</div>
         </div>
         <label class="check"><input type="checkbox" data-k="testVerify" ${cfg.testVerify !== false ? 'checked' : ''}/> ${L('代码题用站点的 Test 二次验证', 'Verify code with the site’s Tests')}</label>
-        <div class="hint" style="margin:-2px 0 8px">${L('写完代码先点一下 IDE 里橙色的「Tests」按钮：全过就照常提交；有错就把错误详情摊给你看，等你点「让 AI 重写」还是「直接提交」。关掉能省下跑测试的时间。', 'After the code is written, the orange “Tests” button in the IDE is clicked for you: if everything passes it submits as usual; if something fails, the error details are shown and you choose “let AI rewrite” or “submit anyway”. Turning it off saves the time spent running tests.')}</div>
+        <div class="hint" style="margin:-2px 0 8px">${L('写完代码先点一下 IDE 里橙色的「Tests」按钮：全过就照常提交；有错就把错误详情摊给你看，等你点「让 AI 再改一版」还是「直接提交」。没有 Tests 按钮的题会改用 IDE 的「Run code」跑一遍，再跟课程里写的期望输出比对。关掉能省下跑测试的时间。', 'After the code is written, the orange “Tests” button in the IDE is clicked for you: if everything passes it submits as usual; if something fails, the error details are shown and you choose “let AI rewrite” or “submit anyway”. Questions without a Tests button are run through the IDE’s “Run code” and compared with the expected output in the lesson. Turning it off saves the time spent running tests.')}</div>
+        <div class="field">
+          <label>${L('代码题最多重写几次', 'Max code rewrites')}</label>
+          <input type="number" step="1" min="1" max="6" data-k="codeRetryMax" value="${Number(cfg.codeRetryMax) || 3}" />
+          <div class="hint" style="margin:4px 0 0">${L('每一次重写都会把上一次的失败信息（期望输出 / 实际输出 / 超时或报错）一起交给模型（1~6 次，默认 3）。次数用完就只让你自己改。', 'Every rewrite gets the previous failure (expected / actual output, timeout or error) passed to the model (1–6, default 3). When they run out, only you can edit the code.')}</div>
+        </div>
+        <label class="check"><input type="checkbox" data-k="reviewText" ${cfg.reviewText !== false ? 'checked' : ''}/> ${L('文字题提交前先给我看一遍（可以直接改）', 'Show text answers before turning them in (editable)')}</label>
+        <div class="hint" style="margin:-2px 0 8px">${L('简答 / 自由回答题主观性强、交出去又改不回来，所以默认先停下来：卡片上给一个能改的文本框，你点「确认提交」才交。', 'Short-answer / free-response questions are subjective and cannot be changed once submitted, so the flow stops first: the card shows an editable box and only submits after you confirm.')}</div>
+        <label class="check"><input type="checkbox" data-k="confirmSubmit" ${cfg.confirmSubmit ? 'checked' : ''}/> ${L('提交任何内容前都先让我确认一下', 'Confirm before submitting anything')}</label>
+        <div class="hint" style="margin:-2px 0 8px">${L('选择题、填空题、代码题也算：插件填好后停下来等你点「确认提交」。', 'Applies to multiple choice, fill-in-the-blank and code too: the plugin fills everything in and waits for your click.')}</div>
 
         <details class="adv">
           <summary>${L('高级设置', 'Advanced')}</summary>
@@ -1774,6 +1883,11 @@ details.adv .adv-body { padding-top: 6px; }
       put('codeWaitSec', Math.max(3, Math.min(10, Number(read('codeWaitSec')) || 5)));
       const testVerify = read('testVerify');
       if (testVerify !== undefined) put('testVerify', !!testVerify);
+      put('codeRetryMax', Math.max(1, Math.min(6, Number(read('codeRetryMax')) || 3)));
+      const reviewText = read('reviewText');
+      if (reviewText !== undefined) put('reviewText', !!reviewText);
+      const confirmSubmit = read('confirmSubmit');
+      if (confirmSubmit !== undefined) put('confirmSubmit', !!confirmSubmit);
       put('contextChars', Number(read('contextChars')) || 6000);
       put('language', read('language'));
       put('outputLangCustom', read('outputLangCustom'));
